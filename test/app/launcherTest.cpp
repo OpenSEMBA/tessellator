@@ -1532,6 +1532,14 @@ TEST_F(LauncherTest, embeddedSurfaceOnSquareInSquareIsContinuousStrip)
     EXPECT_GT(validateEmbeddedSurfaceCase(input), 0u);
 }
 
+TEST_F(LauncherTest, embeddedSurfaceOnGenericThinGapCaseSucceeds)
+{
+    const std::string input =
+        "testData/cases/genericThinGap/genericThinGap.tessellator.json";
+    std::string error;
+    ASSERT_EQ(callLauncher(input, error), EXIT_SUCCESS) << error;
+}
+
 TEST_F(LauncherTest, embeddedSurfaceWorksAtIncreasingResolutions)
 {
     const std::vector<std::pair<std::string, std::string>> cases = {
