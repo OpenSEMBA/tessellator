@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 env:
-  VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+  VCPKG_COMMIT: eed289f6e06a5e7a5c9e6a729671b0a56af7dd69
   WINDOWS_FILENAME: opensemba-tessellator-windows-x64.tar.gz
   LINUX_FILENAME: opensemba-tessellator-linux-x64.tar.gz
 
@@ -48,6 +48,12 @@ jobs:
     name: ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
 
+    # vcpkg binary cache (Windows only) persisted with actions/cache. Shares
+    # its key format with build-and-test.yml so both workflows reuse it.
+    env:
+      VCPKG_BINARY_CACHE_DIR: ${{ github.workspace }}/vcpkg-bincache
+      VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/vcpkg-bincache,readwrite
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -76,25 +82,45 @@ jobs:
         if: runner.os == 'Windows'
         uses: lukka/get-cmake@latest
 
-      - name: Export GitHub Actions cache environment variables (Windows)
-        if: runner.os == 'Windows'
-        uses: actions/github-script@v7
-        with:
-          script: |
-            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
-
       - name: Set up vcpkg (Windows)
         if: runner.os == 'Windows'
         uses: lukka/run-vcpkg@v11
         with:
-          vcpkgGitCommitId: eed289f6e06a5e7a5c9e6a729671b0a56af7dd69
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT }}
 
-      - name: Configure and build (Windows)
+      - name: Create vcpkg binary cache directory (Windows)
         if: runner.os == 'Windows'
-        run: |
-          cmake --preset ${{ matrix.preset }} -S . -B build
-          cmake --build build --config Release -j
+        run: cmake -E make_directory "${{ env.VCPKG_BINARY_CACHE_DIR }}"
+
+      - name: Restore vcpkg binary cache (Windows)
+        id: vcpkg-cache
+        if: runner.os == 'Windows'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.VCPKG_BINARY_CACHE_DIR }}
+          key: vcpkg-${{ runner.os }}-${{ matrix.preset }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-${{ matrix.preset }}-
+
+      - name: Configure (Windows)
+        id: windows-configure
+        if: runner.os == 'Windows'
+        run: cmake --preset ${{ matrix.preset }} -S . -B build
+
+      - name: Save vcpkg binary cache (Windows)
+        if: >-
+          always() &&
+          runner.os == 'Windows' &&
+          steps.vcpkg-cache.outputs.cache-hit != 'true' &&
+          steps.windows-configure.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.VCPKG_BINARY_CACHE_DIR }}
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        run: cmake --build build --config Release -j
 
       - name: Run tests (Windows)
         if: runner.os == 'Windows'
