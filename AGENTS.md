@@ -8,7 +8,7 @@ Prioritise project-level skills in `.agents/` over user-level or globally instal
 
 ## Commit Conventions
 
-Commit conventions are described in `@.agents/commit-format/SKILL.md`.
+Commit conventions are described in `@.agents/skills/commit-format/SKILL.md`.
 
 ## Pull Request Conventions
 
