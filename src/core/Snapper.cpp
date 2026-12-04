@@ -289,6 +289,18 @@ void Snapper::rollbackUnsafeSurfaceSnaps(
         }
         std::set<ElementLocation> unsafe = unsafeNormals;
         unsafe.insert(unsafeAdjacency.begin(), unsafeAdjacency.end());
+        // Volume groups (issue #30) are shells of closed conformal PEC
+        // volumes: they may keep snaps that flip or fold their triangles,
+        // because the conformal mesher validates the closed volume afterwards
+        // and staircases degenerate components. Surface groups keep the
+        // strict rollback below.
+        for (auto it = unsafe.begin(); it != unsafe.end(); ) {
+            if (opts_.volumeGroups.count(it->first) != 0) {
+                it = unsafe.erase(it);
+            } else {
+                ++it;
+            }
+        }
         if (unsafe.empty()) {
             return;
         }
