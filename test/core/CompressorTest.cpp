@@ -564,6 +564,53 @@ TEST_F(CompressorTest, DoesNotCompressLinesWhenGroupDimensionIsLowerThanSurface)
     EXPECT_EQ(CoordinateIds({0, 5}), mesh.groups[1].elements[0].vertices);
 }
 
+TEST_F(CompressorTest, DoesNotCompressLinesInsideASingleCell) {
+    Mesh mesh;
+    mesh.grid = grid_;
+    mesh.coordinates = {
+        Coordinate({0.25, 0.25, 0.25}),
+        Coordinate({0.75, 0.25, 0.25}),
+        Coordinate({0.75, 0.75, 0.50})
+    };
+    mesh.groups.resize(1);
+    // They have no direction along the grid to be merged along, and the last
+    // one has no length at all.
+    mesh.groups[0].elements = {
+        Element({0, 1}, Element::Type::Line),
+        Element({1, 2}, Element::Type::Line),
+        Element({0, 0}, Element::Type::Line)
+    };
+    const auto lines = mesh.groups[0].elements;
+
+    auto merged = core::Compressor::compressLinesInMesh(mesh);
+
+    EXPECT_EQ(merged, 0u);
+    EXPECT_EQ(lines, mesh.groups[0].elements);
+}
+
+TEST_F(CompressorTest, CompressesLinesNextToLinesInsideASingleCell) {
+    Mesh mesh;
+    mesh.grid = grid_;
+
+    addLine(mesh, {0, 0, 0}, {0, 0, 1});
+    addLine(mesh, {0, 0, 1}, {0, 0, 2});
+
+    mesh.coordinates.push_back(Coordinate({0.25, 0.25, 0.25}));
+    mesh.coordinates.push_back(Coordinate({0.75, 0.25, 0.25}));
+    const Element lineInsideCell({3, 4}, Element::Type::Line);
+    mesh.groups[0].elements.push_back(lineInsideCell);
+
+    auto merged = core::Compressor::compressLinesInMesh(mesh);
+
+    EXPECT_EQ(merged, 1u);
+    const auto& elements = mesh.groups[0].elements;
+    ASSERT_EQ(elements.size(), 2u);
+    EXPECT_NE(std::find(elements.begin(), elements.end(), lineInsideCell), elements.end());
+    EXPECT_NE(
+        std::find(elements.begin(), elements.end(), Element({0, 2}, Element::Type::Line)),
+        elements.end());
+}
+
 // ============== Volume Compression Tests ==============
 
 TEST_F(CompressorTest, Compress2x2x2HexahedraIntoOne) {
