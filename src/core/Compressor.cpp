@@ -303,10 +303,11 @@ std::vector<Element> Compressor::compressLines_(
         std::array<Cell, 2> auxCells;
         auxCells[0] = utils::GridTools::toCell(coords[lines[l].vertices[0]]);
         auxCells[1] = utils::GridTools::toCell(coords[lines[l].vertices[1]]);
-        GridLine gridLine;
+        GridLine gridLine{};
         Sign sign = 1;
         Axis direction = 0;
-        for (Axis d = X; X <= Z; d++) {
+        bool alongAxis = false;
+        for (Axis d = X; d <= Z; d++) {
             if (auxCells[0](d) != auxCells[1](d)) {
                 if (auxCells[0](d) > auxCells[1](d)) {
                     sign = -1;
@@ -316,8 +317,14 @@ std::vector<Element> Compressor::compressLines_(
                 Axis d2 = (d + 2) % 3;
                 gridLine[0] = auxCells[0](d1);
                 gridLine[1] = auxCells[0](d2);
+                alongAxis = true;
                 break;
             }
+        }
+        // A line inside a single cell has no direction to be merged along.
+        if (!alongAxis) {
+            result.push_back(lines[l]);
+            continue;
         }
         signDirLines[std::make_pair(gridLine,
                                      std::make_pair(sign, direction))].push_back(l);
