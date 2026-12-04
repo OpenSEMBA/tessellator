@@ -18,6 +18,18 @@ public:
     // Returns number of lines merged (original_count - compressed_count)
     static std::size_t compressLinesInMesh(Mesh& mesh, const std::vector<Element::Type> & dimensionPolicy = {});
 
+    // Merge hexahedra that fill whole grid cells into fewer, larger boxes.
+    // Coordinates must be relative, as for the other compressions. Only
+    // hexahedra whose eight vertices are the corners of a box of grid cells,
+    // in the usual hexahedron vertex order, are merged; any other element is
+    // left untouched. Boxes of a group are merged when they have the same
+    // cross-section along one axis and touch or overlap along it, so the
+    // occupied cells never change. Groups are compressed independently.
+    // Merged boxes reuse the vertex ids of the hexahedra they replace, so no
+    // coordinates are added.
+    // Returns number of hexahedra merged (original_count - compressed_count)
+    static std::size_t compressVolumesInMesh(Mesh& mesh);
+
 private:
     // Group surfaces by (grid_plane, sign, axis) and compress each group
     static std::vector<Element> compressSurfaces_(
