@@ -1,0 +1,19 @@
+{
+    "grid": {
+        "numberOfCells": [10, 10, 2],
+        "boundingBox": [
+            [  0.0,   0.0, -10.0],
+            [100.0, 100.0,  10.0]
+        ]
+    },
+    "object": {"filename": "plate_with_hole_r21p5.stl"},
+    "mesher": {
+      "type" : "conformal",
+      "options" : {
+        "edgePoints" : 2,
+        "forbiddenLength" : 0.1,
+        "compress": true,
+        "allow_log" : true
+      }
+    }
+}
