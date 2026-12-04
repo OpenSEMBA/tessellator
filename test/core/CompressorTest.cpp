@@ -1,4 +1,10 @@
 #include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <map>
+
 #include "core/Compressor.h"
 #include "MeshFixtures.h"
 #include "utils/MeshTools.h"
@@ -7,6 +13,64 @@ using namespace meshlib;
 using namespace meshlib::utils::meshTools;
 
 namespace meshlib::tests {
+
+namespace {
+
+using GridIndex = std::array<int, 3>;
+
+GridIndex toGridIndex(const Coordinate& coordinate) {
+    return {
+        static_cast<int>(std::lround(coordinate[0])),
+        static_cast<int>(std::lround(coordinate[1])),
+        static_cast<int>(std::lround(coordinate[2]))
+    };
+}
+
+// Expects the grid is unit spaced, so that coordinates are grid indices.
+void expectHexahedronFillsBox(
+        const Mesh& mesh, const Element& element,
+        const GridIndex& lower, const GridIndex& upper) {
+    ASSERT_TRUE(element.isHexahedron());
+    const std::array<GridIndex, 8> corners{{
+        {{lower[0], lower[1], lower[2]}}, {{upper[0], lower[1], lower[2]}},
+        {{upper[0], upper[1], lower[2]}}, {{lower[0], upper[1], lower[2]}},
+        {{lower[0], lower[1], upper[2]}}, {{upper[0], lower[1], upper[2]}},
+        {{upper[0], upper[1], upper[2]}}, {{lower[0], upper[1], upper[2]}}
+    }};
+    for (std::size_t k = 0; k < corners.size(); ++k) {
+        ASSERT_LT(element.vertices[k], mesh.coordinates.size());
+        EXPECT_EQ(corners[k], toGridIndex(mesh.coordinates[element.vertices[k]]))
+            << "corner " << k;
+    }
+}
+
+// Number of hexahedra of the group covering each cell.
+std::map<GridIndex, int> cellCoverage(const Mesh& mesh, GroupId groupId) {
+    std::map<GridIndex, int> coverage;
+    for (const Element& element : mesh.groups[groupId].elements) {
+        if (!element.isHexahedron()) {
+            continue;
+        }
+        const GridIndex lower = toGridIndex(mesh.coordinates[element.vertices[0]]);
+        const GridIndex upper = toGridIndex(mesh.coordinates[element.vertices[6]]);
+        for (int x = lower[0]; x < upper[0]; ++x) {
+            for (int y = lower[1]; y < upper[1]; ++y) {
+                for (int z = lower[2]; z < upper[2]; ++z) {
+                    ++coverage[{x, y, z}];
+                }
+            }
+        }
+    }
+    return coverage;
+}
+
+std::size_t countGroupHexahedra(const Mesh& mesh, GroupId groupId) {
+    return std::count_if(
+        mesh.groups[groupId].elements.begin(), mesh.groups[groupId].elements.end(),
+        [](const Element& element) { return element.isHexahedron(); });
+}
+
+}
 
 class CompressorTest : public ::testing::Test {
 protected:
@@ -498,6 +562,273 @@ TEST_F(CompressorTest, DoesNotCompressLinesWhenGroupDimensionIsLowerThanSurface)
     EXPECT_EQ(5, mesh.groups[2].elements.size());
     EXPECT_EQ(CoordinateIds({0, 5}), mesh.groups[0].elements[0].vertices);
     EXPECT_EQ(CoordinateIds({0, 5}), mesh.groups[1].elements[0].vertices);
+}
+
+// ============== Volume Compression Tests ==============
+
+TEST_F(CompressorTest, Compress2x2x2HexahedraIntoOne) {
+    Mesh mesh;
+    mesh.grid = grid_;
+
+    for (int x = 0; x < 2; ++x) {
+        for (int y = 0; y < 2; ++y) {
+            for (int z = 0; z < 2; ++z) {
+                addHexahedron(mesh, {x, y, z}, {x + 1, y + 1, z + 1});
+            }
+        }
+    }
+    const auto numCoordinates = mesh.coordinates.size();
+
+    EXPECT_EQ(countMeshElementsIf(mesh, isHexahedron), 8u);
+
+    auto merged = core::Compressor::compressVolumesInMesh(mesh);
+
+    EXPECT_EQ(merged, 7u);
+    ASSERT_EQ(mesh.groups[0].elements.size(), 1u);
+    expectHexahedronFillsBox(mesh, mesh.groups[0].elements[0], {0, 0, 0}, {2, 2, 2});
+    // Merged boxes reuse the vertices of the boxes they replace.
+    EXPECT_EQ(mesh.coordinates.size(), numCoordinates);
+}
+
+TEST_F(CompressorTest, CompressColumnsOfTheSameHeightIntoOneBox) {
+    Mesh mesh;
+    mesh.grid = grid_;
+
+    // Four columns along z, as the volume filler builds them.
+    addHexahedron(mesh, {0, 0, 0}, {1, 1, 3});
+    addHexahedron(mesh, {1, 0, 0}, {2, 1, 3});
+    addHexahedron(mesh, {0, 1, 0}, {1, 2, 3});
+    addHexahedron(mesh, {1, 1, 0}, {2, 2, 3});
+
+    auto merged = core::Compressor::compressVolumesInMesh(mesh);
+
+    EXPECT_EQ(merged, 3u);
+    ASSERT_EQ(mesh.groups[0].elements.size(), 1u);
+    expectHexahedronFillsBox(mesh, mesh.groups[0].elements[0], {0, 0, 0}, {2, 2, 3});
+}
+
+TEST_F(CompressorTest, CompressTouchingHexahedraAlongEveryAxis) {
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        SCOPED_TRACE("axis " + std::to_string(axis));
+
+        // Two boxes of different lengths along the axis, touching at 2.
+        GridIndex firstUpper{1, 1, 1};
+        firstUpper[axis] = 2;
+        GridIndex secondLower{0, 0, 0};
+        secondLower[axis] = 2;
+        GridIndex secondUpper{1, 1, 1};
+        secondUpper[axis] = 5;
+
+        Mesh mesh;
+        mesh.grid = grid_;
+        addHexahedron(mesh, {0, 0, 0}, firstUpper);
+        addHexahedron(mesh, secondLower, secondUpper);
+
+        auto merged = core::Compressor::compressVolumesInMesh(mesh);
+
+        EXPECT_EQ(merged, 1u);
+        ASSERT_EQ(mesh.groups[0].elements.size(), 1u);
+        expectHexahedronFillsBox(mesh, mesh.groups[0].elements[0], {0, 0, 0}, secondUpper);
+    }
+}
+
+TEST_F(CompressorTest, DoesNotCompressHexahedraWithDifferentCrossSections) {
+    Mesh mesh;
+    mesh.grid = grid_;
+
+    // They share a face, but it is taller on the first one.
+    addHexahedron(mesh, {0, 0, 0}, {1, 1, 2});
+    addHexahedron(mesh, {1, 0, 0}, {2, 1, 1});
+
+    auto merged = core::Compressor::compressVolumesInMesh(mesh);
+
+    EXPECT_EQ(merged, 0u);
+    ASSERT_EQ(mesh.groups[0].elements.size(), 2u);
+}
+
+TEST_F(CompressorTest, DoesNotCompressDisconnectedHexahedra) {
+    Mesh mesh;
+    mesh.grid = grid_;
+
+    addHexahedron(mesh, {0, 0, 0}, {1, 1, 1});
+    addHexahedron(mesh, {2, 0, 0}, {3, 1, 1});
+    // They only touch along an edge.
+    addHexahedron(mesh, {0, 1, 1}, {1, 2, 2});
+
+    auto merged = core::Compressor::compressVolumesInMesh(mesh);
+
+    EXPECT_EQ(merged, 0u);
+    ASSERT_EQ(mesh.groups[0].elements.size(), 3u);
+}
+
+TEST_F(CompressorTest, CompressLShapeIntoTwoBoxes) {
+    Mesh mesh;
+    mesh.grid = grid_;
+
+    addHexahedron(mesh, {0, 0, 0}, {1, 1, 1});
+    addHexahedron(mesh, {1, 0, 0}, {2, 1, 1});
+    addHexahedron(mesh, {0, 1, 0}, {1, 2, 1});
+
+    auto merged = core::Compressor::compressVolumesInMesh(mesh);
+
+    EXPECT_EQ(merged, 1u);
+    ASSERT_EQ(mesh.groups[0].elements.size(), 2u);
+    expectHexahedronFillsBox(mesh, mesh.groups[0].elements[0], {0, 0, 0}, {2, 1, 1});
+    expectHexahedronFillsBox(mesh, mesh.groups[0].elements[1], {0, 1, 0}, {1, 2, 1});
+}
+
+TEST_F(CompressorTest, CompressRepeatedHexahedraIntoOne) {
+    Mesh mesh;
+    mesh.grid = grid_;
+
+    addHexahedron(mesh, {0, 0, 0}, {2, 1, 1});
+    addHexahedron(mesh, {0, 0, 0}, {2, 1, 1});
+
+    auto merged = core::Compressor::compressVolumesInMesh(mesh);
+
+    EXPECT_EQ(merged, 1u);
+    ASSERT_EQ(mesh.groups[0].elements.size(), 1u);
+    expectHexahedronFillsBox(mesh, mesh.groups[0].elements[0], {0, 0, 0}, {2, 1, 1});
+}
+
+TEST_F(CompressorTest, CompressOverlappingHexahedraWithTheSameCrossSection) {
+    {
+        Mesh mesh;
+        mesh.grid = grid_;
+        addHexahedron(mesh, {0, 0, 0}, {3, 1, 1});
+        addHexahedron(mesh, {1, 0, 0}, {2, 1, 1});
+
+        EXPECT_EQ(core::Compressor::compressVolumesInMesh(mesh), 1u);
+        ASSERT_EQ(mesh.groups[0].elements.size(), 1u);
+        expectHexahedronFillsBox(mesh, mesh.groups[0].elements[0], {0, 0, 0}, {3, 1, 1});
+    }
+    {
+        Mesh mesh;
+        mesh.grid = grid_;
+        addHexahedron(mesh, {0, 0, 0}, {2, 1, 1});
+        addHexahedron(mesh, {1, 0, 0}, {3, 1, 1});
+
+        EXPECT_EQ(core::Compressor::compressVolumesInMesh(mesh), 1u);
+        ASSERT_EQ(mesh.groups[0].elements.size(), 1u);
+        expectHexahedronFillsBox(mesh, mesh.groups[0].elements[0], {0, 0, 0}, {3, 1, 1});
+    }
+}
+
+TEST_F(CompressorTest, DoesNotCompressHexahedraOfDifferentGroups) {
+    Mesh mesh;
+    mesh.grid = grid_;
+
+    addHexahedron(mesh, {0, 0, 0}, {1, 1, 1}, 0);
+    addHexahedron(mesh, {1, 0, 0}, {2, 1, 1}, 1);
+    addHexahedron(mesh, {0, 0, 0}, {1, 1, 1}, 1);
+
+    auto merged = core::Compressor::compressVolumesInMesh(mesh);
+
+    EXPECT_EQ(merged, 1u);
+    ASSERT_EQ(mesh.groups[0].elements.size(), 1u);
+    ASSERT_EQ(mesh.groups[1].elements.size(), 1u);
+    expectHexahedronFillsBox(mesh, mesh.groups[0].elements[0], {0, 0, 0}, {1, 1, 1});
+    expectHexahedronFillsBox(mesh, mesh.groups[1].elements[0], {0, 0, 0}, {2, 1, 1});
+}
+
+TEST_F(CompressorTest, LeavesElementsThatAreNotGridBoxesUntouched) {
+    Mesh mesh;
+    mesh.grid = grid_;
+
+    addHexahedron(mesh, {0, 0, 0}, {1, 1, 1});                     // 0: merged
+    addQuad(mesh, {0, 0, 3}, {1, 0, 3}, {1, 1, 3}, {0, 1, 3});     // 1: quad
+    addLine(mesh, {0, 0, 4}, {1, 0, 4});                           // 2: line
+    addHexahedron(mesh, {1, 0, 0}, {2, 1, 1});                     // 3: merged
+    addHexahedron(mesh, {0, 1, 0}, {1, 2, 1});                     // 4: reversed
+    addHexahedron(mesh, {0, 2, 0}, {1, 3, 1});                     // 5: off the grid
+
+    auto& elements = mesh.groups[0].elements;
+    std::reverse(elements[4].vertices.begin(), elements[4].vertices.end());
+    mesh.coordinates.push_back(Coordinate({0.5, 2.0, 0.0}));
+    elements[5].vertices[0] = mesh.coordinates.size() - 1;
+
+    const Element quad = elements[1];
+    const Element line = elements[2];
+    const Element reversed = elements[4];
+    const Element offGrid = elements[5];
+
+    auto merged = core::Compressor::compressVolumesInMesh(mesh);
+
+    EXPECT_EQ(merged, 1u);
+    ASSERT_EQ(elements.size(), 5u);
+    expectHexahedronFillsBox(mesh, elements[0], {0, 0, 0}, {2, 1, 1});
+    EXPECT_EQ(quad, elements[1]);
+    EXPECT_EQ(line, elements[2]);
+    EXPECT_EQ(reversed, elements[3]);
+    EXPECT_EQ(offGrid, elements[4]);
+}
+
+TEST_F(CompressorTest, IgnoresMeshesWithoutHexahedra) {
+    Mesh mesh;
+    mesh.grid = grid_;
+
+    addQuad(mesh, {0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0});
+    addLine(mesh, {0, 0, 1}, {1, 0, 1});
+
+    EXPECT_EQ(core::Compressor::compressVolumesInMesh(mesh), 0u);
+    EXPECT_EQ(mesh.groups[0].elements.size(), 2u);
+
+    Mesh empty;
+    empty.grid = grid_;
+    EXPECT_EQ(core::Compressor::compressVolumesInMesh(empty), 0u);
+}
+
+TEST_F(CompressorTest, CompressedHexahedraCoverTheSameCellsOnce) {
+    Mesh mesh;
+    mesh.grid = grid_;
+
+    // A blob in the first group and an irregular pattern in the second.
+    for (int x = 0; x < 6; ++x) {
+        for (int y = 0; y < 6; ++y) {
+            for (int z = 0; z < 6; ++z) {
+                const double distance2 =
+                    (x - 2.5) * (x - 2.5) + (y - 2.5) * (y - 2.5) + (z - 2.5) * (z - 2.5);
+                if (distance2 < 7.5) {
+                    addHexahedron(mesh, {x, y, z}, {x + 1, y + 1, z + 1}, 0);
+                }
+                if ((x * 7 + y * 3 + z * 5) % 3 != 0) {
+                    addHexahedron(mesh, {x, y, z}, {x + 1, y + 1, z + 1}, 1);
+                }
+            }
+        }
+    }
+    const auto coverageBefore = std::array<std::map<GridIndex, int>, 2>{
+        cellCoverage(mesh, 0), cellCoverage(mesh, 1)};
+    const std::array<std::size_t, 2> hexahedraBefore{
+        countGroupHexahedra(mesh, 0), countGroupHexahedra(mesh, 1)};
+    const auto numCoordinates = mesh.coordinates.size();
+
+    auto merged = core::Compressor::compressVolumesInMesh(mesh);
+
+    std::size_t hexahedraAfter = 0;
+    for (GroupId g = 0; g < 2; ++g) {
+        SCOPED_TRACE("group " + std::to_string(g));
+        const auto coverageAfter = cellCoverage(mesh, g);
+        EXPECT_EQ(coverageBefore[g].size(), coverageAfter.size());
+        for (const auto& [cell, count] : coverageAfter) {
+            EXPECT_EQ(1, count);
+            EXPECT_EQ(1u, coverageBefore[g].count(cell));
+        }
+        EXPECT_LT(countGroupHexahedra(mesh, g), hexahedraBefore[g]);
+        hexahedraAfter += countGroupHexahedra(mesh, g);
+    }
+    EXPECT_EQ(hexahedraBefore[0] + hexahedraBefore[1] - hexahedraAfter, merged);
+    EXPECT_EQ(mesh.coordinates.size(), numCoordinates);
+    for (const Group& group : mesh.groups) {
+        for (const Element& element : group.elements) {
+            for (CoordinateId vertex : element.vertices) {
+                EXPECT_LT(vertex, mesh.coordinates.size());
+            }
+        }
+    }
+
+    // Nothing is left to merge.
+    EXPECT_EQ(core::Compressor::compressVolumesInMesh(mesh), 0u);
 }
 
 }

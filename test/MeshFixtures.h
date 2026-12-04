@@ -1355,4 +1355,25 @@ static void addLine(Mesh& mesh, const std::array<int, 3>& v0, const std::array<i
     mesh.groups[groupId].elements.push_back(Element({c0, c1}, Element::Type::Line));
 }
 
+// Helper to add a hexahedron filling the box of cells [lower, upper) to a mesh
+static void addHexahedron(Mesh& mesh, const std::array<int, 3>& lower, const std::array<int, 3>& upper,
+                          GroupId groupId = 0) {
+    if (mesh.groups.size() <= groupId) {
+        mesh.groups.resize(groupId + 1);
+    }
+
+    const std::array<std::array<int, 3>, 8> corners{{
+        {{lower[0], lower[1], lower[2]}}, {{upper[0], lower[1], lower[2]}},
+        {{upper[0], upper[1], lower[2]}}, {{lower[0], upper[1], lower[2]}},
+        {{lower[0], lower[1], upper[2]}}, {{upper[0], lower[1], upper[2]}},
+        {{upper[0], upper[1], upper[2]}}, {{lower[0], upper[1], upper[2]}}
+    }};
+    std::vector<CoordinateId> vertices;
+    for (const auto& corner : corners) {
+        vertices.push_back(findOrAddCoord(mesh, corner));
+    }
+
+    mesh.groups[groupId].elements.push_back(Element(vertices, Element::Type::Volume));
+}
+
 }
