@@ -171,6 +171,42 @@ bool isSingleClosedHexahedralVolume(const Mesh& mesh)
         && isSingleClosedSurface(boundary);
 }
 
+// Number of hexahedra covering each cell of the grid, x running fastest.
+std::vector<unsigned char> countHexahedraCoveringCells(const Mesh& mesh)
+{
+    const GridTools tools(mesh.grid);
+    std::array<std::size_t, 3> size;
+    for (Axis axis : {X, Y, Z}) {
+        size[axis] = mesh.grid[axis].size() - 1;
+    }
+
+    std::vector<unsigned char> coverage(size[X] * size[Y] * size[Z], 0);
+    for (const auto& group : mesh.groups) {
+        for (const auto& element : group.elements) {
+            if (!element.isHexahedron()) {
+                continue;
+            }
+            Cell lower = tools.getCell(mesh.coordinates[element.vertices[0]]);
+            Cell upper = lower;
+            for (CoordinateId vertex : element.vertices) {
+                const Cell cell = tools.getCell(mesh.coordinates[vertex]);
+                for (Axis axis : {X, Y, Z}) {
+                    lower[axis] = std::min(lower[axis], cell[axis]);
+                    upper[axis] = std::max(upper[axis], cell[axis]);
+                }
+            }
+            for (CellDir z = lower[Z]; z < upper[Z]; ++z) {
+                for (CellDir y = lower[Y]; y < upper[Y]; ++y) {
+                    for (CellDir x = lower[X]; x < upper[X]; ++x) {
+                        ++coverage[(z * size[Y] + y) * size[X] + x];
+                    }
+                }
+            }
+        }
+    }
+    return coverage;
+}
+
 }
 
 
@@ -519,8 +555,9 @@ TEST_F(StaircaseMesherTest, mesh_tetrahedron_volume_2x2){
     EXPECT_EQ(0, countMeshElementsIf(staircasedMesh, isTriangle));
     EXPECT_EQ(0, countMeshElementsIf(staircasedMesh, isQuad));
     EXPECT_EQ(0, countMeshElementsIf(staircasedMesh, isTetrahedron));
-    EXPECT_EQ(4, countMeshElementsIf(staircasedMesh, isHexahedron));
-    EXPECT_EQ(18, staircasedMesh.coordinates.size());
+    // The four columns the volume is filled with are compressed into a single box.
+    EXPECT_EQ(1, countMeshElementsIf(staircasedMesh, isHexahedron));
+    EXPECT_EQ(8, staircasedMesh.coordinates.size());
 
 }
 
@@ -535,8 +572,37 @@ TEST_F(StaircaseMesherTest, mesh_surface_volume_2x2){
     EXPECT_EQ(0, countMeshElementsIf(staircasedMesh, isTriangle));
     EXPECT_EQ(0, countMeshElementsIf(staircasedMesh, isQuad));
     EXPECT_EQ(0, countMeshElementsIf(staircasedMesh, isTetrahedron));
+    EXPECT_EQ(1, countMeshElementsIf(staircasedMesh, isHexahedron));
+    EXPECT_EQ(8, staircasedMesh.coordinates.size());
+
+}
+
+TEST_F(StaircaseMesherTest, mesh_surface_volume_2x2_without_compression){
+
+	Mesh m = buildCubeSurfaceMesh(0.5);
+    meshlib::meshers::StaircaseMesherOptions opts;
+    opts.volumeGroups.insert(0);
+    opts.compress = false;
+    auto staircasedMesh = StaircaseMesher{m, opts }.mesh();
+
+    EXPECT_EQ(0, countMeshElementsIf(staircasedMesh, isQuad));
     EXPECT_EQ(4, countMeshElementsIf(staircasedMesh, isHexahedron));
     EXPECT_EQ(18, staircasedMesh.coordinates.size());
+
+}
+
+TEST_F(StaircaseMesherTest, mesh_surface_volume_2x2_does_not_compress_split_hexahedra){
+
+	Mesh m = buildCubeSurfaceMesh(0.5);
+    meshlib::meshers::StaircaseMesherOptions opts;
+    opts.volumeGroups.insert(0);
+    opts.compress = true;
+    opts.splitHexahedra = true;
+    auto staircasedMesh = StaircaseMesher{m, opts }.mesh();
+
+    EXPECT_EQ(0, countMeshElementsIf(staircasedMesh, isQuad));
+    EXPECT_EQ(8, countMeshElementsIf(staircasedMesh, isHexahedron));
+    EXPECT_EQ(27, staircasedMesh.coordinates.size());
 
 }
 
@@ -574,6 +640,28 @@ TEST_F(StaircaseMesherTest, meshesSelectedNonzeroVolumeGroupWithHexahedra)
     EXPECT_EQ(4, std::count_if(
         result.groups[1].elements.begin(), result.groups[1].elements.end(), isHexahedron));
     EXPECT_EQ(26, result.coordinates.size());
+}
+
+TEST_F(StaircaseMesherTest, compressesSurfaceAndVolumeGroupsIndependently)
+{
+    Mesh mesh = buildCubeSurfaceMesh(0.5);
+    mesh.groups[0].name = "surface";
+    mesh.groups.push_back(mesh.groups[0]);
+    mesh.groups[1].name = "volume";
+    StaircaseMesherOptions options;
+    options.volumeGroups.insert(1);
+
+    const Mesh result = StaircaseMesher(mesh, options).mesh();
+
+    EXPECT_EQ("surface", result.groups[0].name);
+    EXPECT_EQ("volume", result.groups[1].name);
+    EXPECT_EQ(6, std::count_if(
+        result.groups[0].elements.begin(), result.groups[0].elements.end(), isQuad));
+    EXPECT_EQ(6, result.groups[0].elements.size());
+    EXPECT_EQ(1, result.groups[1].elements.size());
+    EXPECT_EQ(1, std::count_if(
+        result.groups[1].elements.begin(), result.groups[1].elements.end(), isHexahedron));
+    EXPECT_EQ(8, result.coordinates.size());
 }
 
 #if APP_LOADED
@@ -621,11 +709,50 @@ TEST_F(StaircaseMesherTest, fillsSphereWithStaircaseGapsAsClosedVolume)
 
         StaircaseMesherOptions options;
         options.volumeGroups.insert(0);
+        // One hexahedron for each run of filled cells.
+        options.compress = false;
 
         const Mesh result = StaircaseMesher{mesh, options}.mesh();
 
         EXPECT_EQ(resolution.hexahedra, countMeshElementsIf(result, isHexahedron));
         EXPECT_EQ(result.countElems(), countMeshElementsIf(result, isHexahedron));
+    }
+}
+
+TEST_F(StaircaseMesherTest, compressesFilledSphereWithoutChangingTheOccupiedCells)
+{
+    struct Resolution {
+        int cells;
+        std::size_t hexahedra;
+        std::size_t compressedHexahedra;
+    };
+    const std::array<Resolution, 2> resolutions{{
+        {104, 2096, 1087}, {400, 30980, 18020}}};
+
+    for (const Resolution& resolution : resolutions) {
+        SCOPED_TRACE("cells per axis = " + std::to_string(resolution.cells));
+
+        auto mesh = vtkIO::readInputMesh("testData/cases/sphere/sphere.stl");
+        for (auto axis : {X, Y, Z}) {
+            mesh.grid[axis] = utils::GridTools::linspace(
+                -100.0, 100.0, resolution.cells + 1);
+        }
+
+        StaircaseMesherOptions options;
+        options.volumeGroups.insert(0);
+        options.compress = false;
+        const Mesh uncompressed = StaircaseMesher{mesh, options}.mesh();
+        options.compress = true;
+        const Mesh compressed = StaircaseMesher{mesh, options}.mesh();
+
+        EXPECT_EQ(resolution.hexahedra, countMeshElementsIf(uncompressed, isHexahedron));
+        EXPECT_EQ(resolution.compressedHexahedra, countMeshElementsIf(compressed, isHexahedron));
+        EXPECT_EQ(compressed.countElems(), countMeshElementsIf(compressed, isHexahedron));
+
+        // Each cell stays covered by exactly the same number of hexahedra.
+        const bool sameCoverage = countHexahedraCoveringCells(uncompressed)
+            == countHexahedraCoveringCells(compressed);
+        EXPECT_TRUE(sameCoverage);
     }
 }
 
