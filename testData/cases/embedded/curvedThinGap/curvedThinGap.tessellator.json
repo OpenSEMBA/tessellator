@@ -1,0 +1,52 @@
+{
+    "_version": "0.1",
+    "_format": "Tessellator Data File in JSON format",
+    "grid": {
+        "numberOfCells": [
+            107,
+            78,
+            125
+        ],
+        "boundingBox": [
+            [
+                0.0,
+                0.0,
+                0.0
+            ],
+            [
+                535.0,
+                390.0,
+                625.0
+            ]
+        ]
+    },
+    "mesher": {
+        "type": "staircase",
+        "options": {
+            "compress": true
+        }
+    },
+    "objects": [
+        {
+            "filename": "windowLine.vtu",
+            "group": "windowLine",
+            "ghost": false,
+            "volume": false,
+            "mesher": {
+                "type": "staircase",
+                "options": {
+                    "embedded": "surface"
+                }
+            }
+        },
+        {
+            "filename": "hostSurface.vtu",
+            "group": "hostSurface",
+            "ghost": false,
+            "volume": false
+        }
+    ],
+    "output": {
+        "singleFile": false
+    }
+}
