@@ -454,28 +454,37 @@ std::vector<ElementId> solveComponent(
     return sequence;
 }
 
-std::vector<Cell> findHostPath(
+// Grid vertices within `radius` cells (in every axis) of a vertex of the run.
+std::set<Cell> buildCorridor(
+    const std::vector<EmbeddedElementBuilder::Segment>& run,
+    CellDir radius)
+{
+    std::set<Cell> result;
+    for (const auto& segment : run) {
+        for (const Cell& vertex : segment) {
+            for (CellDir dx = -radius; dx <= radius; ++dx) {
+                for (CellDir dy = -radius; dy <= radius; ++dy) {
+                    for (CellDir dz = -radius; dz <= radius; ++dz) {
+                        result.insert(Cell({
+                            vertex[0] + dx,
+                            vertex[1] + dy,
+                            vertex[2] + dz }));
+                    }
+                }
+            }
+        }
+    }
+    return result;
+}
+
+std::vector<Cell> findHostPathInCorridor(
     const Cell& start,
     const Cell& end,
     const std::vector<EmbeddedElementBuilder::Segment>& run,
     const std::map<Cell, std::set<Cell>>& adjacency,
-    const Polyline& sourceLine)
+    const Polyline& sourceLine,
+    const std::set<Cell>& corridor)
 {
-    Cell minimum = run.front()[0];
-    Cell maximum = run.front()[0];
-    for (const auto& segment : run) {
-        for (const Cell& vertex : segment) {
-            for (std::size_t axis = 0; axis < 3; ++axis) {
-                minimum[axis] = std::min(minimum[axis], vertex[axis]);
-                maximum[axis] = std::max(maximum[axis], vertex[axis]);
-            }
-        }
-    }
-    for (std::size_t axis = 0; axis < 3; ++axis) {
-        --minimum[axis];
-        ++maximum[axis];
-    }
-
     // Only allow short local detours. A staircase-phase mismatch normally
     // needs at most two extra unit edges to rejoin the host surface.
     const int maximumPathLength = static_cast<int>(run.size()) + 2;
@@ -511,14 +520,7 @@ std::vector<Cell> findHostPath(
             continue;
         }
         for (const Cell& next : neighbours->second) {
-            bool insideBounds = true;
-            for (std::size_t axis = 0; axis < 3; ++axis) {
-                if (next[axis] < minimum[axis] || next[axis] > maximum[axis]) {
-                    insideBounds = false;
-                    break;
-                }
-            }
-            if (!insideBounds) {
+            if (corridor.count(next) == 0) {
                 continue;
             }
 
@@ -552,6 +554,30 @@ std::vector<Cell> findHostPath(
     }
     std::reverse(path.begin(), path.end());
     return path;
+}
+
+std::vector<Cell> findHostPath(
+    const Cell& start,
+    const Cell& end,
+    const std::vector<EmbeddedElementBuilder::Segment>& run,
+    const std::map<Cell, std::set<Cell>>& adjacency,
+    const Polyline& sourceLine)
+{
+    // The detour must stay in a narrow corridor around the run itself. A
+    // bounding box is not enough: for a long curved run (for example the
+    // arc of a window) the box contains the whole interior, and the
+    // cheapest host path is then a shortcut across the chord instead of a
+    // path that follows the line. The corridor is widened to two cells only
+    // when the host surface drifts further than one cell from the line.
+    for (const CellDir radius : { 1, 2 }) {
+        std::vector<Cell> path = findHostPathInCorridor(
+            start, end, run, adjacency, sourceLine,
+            buildCorridor(run, radius));
+        if (!path.empty()) {
+            return path;
+        }
+    }
+    return {};
 }
 
 } // namespace
