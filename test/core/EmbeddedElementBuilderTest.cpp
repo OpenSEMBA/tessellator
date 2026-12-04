@@ -481,6 +481,73 @@ TEST_F(EmbeddedElementBuilderTest, snapsNearMissCornerToHostSurface)
     EXPECT_LE(countSelectedQuadsAtVertex(strip), 3u);
 }
 
+TEST_F(EmbeddedElementBuilderTest, snapsLongOffSurfaceRunWithoutShortcuttingAcrossIt)
+{
+    // A U-shaped line that runs one cell above a flat host for most of its
+    // length, like the arc of a window lying just off a curved hull. Only the
+    // two ends of the U touch the host. The detour must follow the U on the
+    // host instead of taking the much shorter chord between both ends.
+    const Mesh host = makeSurface(unitSurface(10, 10));
+    const Mesh line = makeLine({
+        { Cell({ 1, 1, 0 }), Cell({ 2, 1, 0 }) },
+        { Cell({ 2, 1, 0 }), Cell({ 2, 1, 1 }) },
+        { Cell({ 2, 1, 1 }), Cell({ 2, 8, 1 }) },
+        { Cell({ 2, 8, 1 }), Cell({ 8, 8, 1 }) },
+        { Cell({ 8, 8, 1 }), Cell({ 8, 1, 1 }) },
+        { Cell({ 8, 1, 1 }), Cell({ 8, 1, 0 }) },
+        { Cell({ 8, 1, 0 }), Cell({ 9, 1, 0 }) }
+    });
+
+    const auto components =
+        EmbeddedElementBuilder::buildOrderedUnitSegments(line);
+    ASSERT_EQ(components.size(), 1u);
+    const Mesh cellAligned =
+        EmbeddedElementBuilder::buildCellAlignedSurface(host, components);
+
+    const auto snapped =
+        EmbeddedElementBuilder::snapComponentsToSurface(
+            cellAligned, components);
+    ASSERT_EQ(snapped.size(), 1u);
+
+    std::set<Cell> lineVertices;
+    for (const auto& segment : components.front()) {
+        lineVertices.insert(segment[0]);
+        lineVertices.insert(segment[1]);
+    }
+    auto isNearLine = [&lineVertices](const Cell& cell) {
+        for (const Cell& vertex : lineVertices) {
+            bool near = true;
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                if (std::abs(cell[axis] - vertex[axis]) > 1) {
+                    near = false;
+                    break;
+                }
+            }
+            if (near) {
+                return true;
+            }
+        }
+        return false;
+    };
+    for (const auto& segment : snapped.front()) {
+        EXPECT_TRUE(isNearLine(segment[0]))
+            << "(" << segment[0][0] << ", " << segment[0][1] << ", "
+            << segment[0][2] << ") is not next to the embedded line.";
+        EXPECT_TRUE(isNearLine(segment[1]))
+            << "(" << segment[1][0] << ", " << segment[1][1] << ", "
+            << segment[1][2] << ") is not next to the embedded line.";
+    }
+
+    EXPECT_NO_THROW(
+        EmbeddedElementBuilder::validateEmbedding(
+            cellAligned, snapped, false));
+    Mesh strip;
+    EXPECT_NO_THROW(
+        strip = EmbeddedElementBuilder::buildSurfaceStrip(
+            cellAligned, snapped));
+    EXPECT_LE(maximumSelectedQuadDegree(strip), 2u);
+}
+
 TEST_F(EmbeddedElementBuilderTest, choosesStripSideNearestSourceLine)
 {
     const Mesh host = makeSurface(unitSurface(4, 4));

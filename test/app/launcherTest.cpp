@@ -1540,6 +1540,78 @@ TEST_F(LauncherTest, embeddedSurfaceOnGenericThinGapCaseSucceeds)
     ASSERT_EQ(callLauncher(input, error), EXIT_SUCCESS) << error;
 }
 
+TEST_F(LauncherTest, embeddedSurfaceOnCurvedThinGapFollowsSourceLine)
+{
+    // Window-shaped closed line on a curved hull. Most of the staircased line
+    // lies one or two cells off the staircased host, including the whole top
+    // arc. Repairing that arc used to shortcut straight across the window,
+    // which made the strip fold inwards and branch.
+    const std::filesystem::path folder =
+        "testData/cases/embedded/curvedThinGap";
+    const std::string input =
+        (folder / "curvedThinGap.tessellator.json").string();
+    std::string error;
+    ASSERT_EQ(callLauncher(input, error), EXIT_SUCCESS) << error;
+
+    const auto host = meshlib::vtkIO::readInputMesh(
+        folder / "hostSurface.tessellator.str.vtk");
+    const auto strip = meshlib::vtkIO::readInputMesh(
+        folder / "windowLine.tessellator.str.vtk");
+    const auto sourceLine = meshlib::vtkIO::readInputMesh(
+        folder / "windowLine.vtu");
+
+    const std::size_t quads =
+        countElements(strip, meshlib::Element::Type::Surface);
+    ASSERT_GT(quads, 0u);
+    EXPECT_EQ(quads, strip.countElems());
+    EXPECT_TRUE(isConnectedStrip(strip));
+
+    std::vector<std::pair<meshlib::Coordinate, meshlib::Coordinate>> segments;
+    for (const meshlib::Group& group : sourceLine.groups) {
+        for (const meshlib::Element& element : group.elements) {
+            if (element.isLine()) {
+                segments.emplace_back(
+                    sourceLine.coordinates[element.vertices[0]],
+                    sourceLine.coordinates[element.vertices[1]]);
+            }
+        }
+    }
+    ASSERT_FALSE(segments.empty());
+
+    auto distanceToSource = [&segments](const meshlib::Coordinate& point) {
+        double best = std::numeric_limits<double>::max();
+        for (const auto& [first, second] : segments) {
+            const meshlib::Coordinate direction = second - first;
+            const double lengthSquared = direction * direction;
+            double t = lengthSquared > 0.0
+                ? ((point - first) * direction) / lengthSquared
+                : 0.0;
+            t = std::max(0.0, std::min(1.0, t));
+            const meshlib::Coordinate offset = point - (first + direction * t);
+            best = std::min(best, std::sqrt(offset * offset));
+        }
+        return best;
+    };
+
+    // Cells are 5 units wide. Allow the strip to sit up to three cells from
+    // the source line, where the host staircase drifts away from it. A
+    // shortcut across the window would be many cells away.
+    constexpr double maximumDistance = 3 * 5.0;
+    for (const meshlib::Group& group : strip.groups) {
+        for (const meshlib::Element& element : group.elements) {
+            ASSERT_TRUE(element.isQuad());
+            EXPECT_TRUE(quadInsideAnyQuad(element, strip, host));
+            meshlib::Coordinate center;
+            for (const meshlib::CoordinateId vertex : element.vertices) {
+                center += strip.coordinates[vertex];
+            }
+            center /= 4.0;
+            EXPECT_LE(distanceToSource(center), maximumDistance)
+                << center.str();
+        }
+    }
+}
+
 TEST_F(LauncherTest, embeddedSurfaceWorksAtIncreasingResolutions)
 {
     const std::vector<std::pair<std::string, std::string>> cases = {
