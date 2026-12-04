@@ -210,6 +210,114 @@ TEST_F(SnapperTest, rejectsSnapsThatInvertIncidentTriangles)
         std::set<Cell>({Cell({0, 0, 0})}));
 }
 
+namespace {
+
+// Same fixture as rejectsSnapsThatInvertIncidentTriangles: snapping vertex 0
+// from (0.328, 0.499) to the cell edge point (0, 0.45) flips the normal of
+// triangle {0, 1, 2} and breaks its orientation against triangle {1, 0, 3}.
+const Coordinate invertingVertexOriginal({0.328, 0.499, 0.0});
+const Coordinate invertingVertexSnapped({0.0, 0.45, 0.0});
+
+Mesh buildSnapInvertingPair(const std::string& groupName)
+{
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(1.0);
+    mesh.coordinates = {
+        invertingVertexOriginal,
+        Relative({0.206, 0.935, 0.0}),
+        Relative({0.355, 0.190, 0.0}),
+        Relative({0.466, 0.718, 0.0}),
+    };
+    mesh.groups = {Group(groupName, {
+        Element({0, 1, 2}),
+        Element({1, 0, 3}),
+    })};
+    return mesh;
+}
+
+bool groupUsesCoordinate(
+    const Mesh& mesh, GroupId groupId, const Coordinate& position)
+{
+    for (const Element& element : mesh.groups[groupId].elements) {
+        for (CoordinateId vertex : element.vertices) {
+            if ((mesh.coordinates[vertex] - position).norm() < 1e-9) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+SnapperOptions invertingPairOptions()
+{
+    SnapperOptions options;
+    options.edgePoints = 4;
+    options.forbiddenLength = 0.25;
+    return options;
+}
+
+} // namespace
+
+TEST_F(SnapperTest, volumeGroupKeepsSnapsThatInvertIncidentTriangles)
+{
+    const Mesh mesh = buildSnapInvertingPair("volume");
+
+    const Snapper surfaceSnapper(mesh, invertingPairOptions());
+    EXPECT_EQ(
+        surfaceSnapper.getCellsToStaircase(),
+        std::set<Cell>({Cell({0, 0, 0})}));
+    EXPECT_TRUE(groupUsesCoordinate(
+        surfaceSnapper.getMesh(), 0, invertingVertexOriginal));
+    EXPECT_FALSE(groupUsesCoordinate(
+        surfaceSnapper.getMesh(), 0, invertingVertexSnapped));
+
+    SnapperOptions volumeOptions = invertingPairOptions();
+    volumeOptions.volumeGroups = {0};
+    const Snapper volumeSnapper(mesh, volumeOptions);
+    const Mesh volumeResult = volumeSnapper.getMesh();
+    EXPECT_TRUE(volumeSnapper.getCellsToStaircase().empty());
+    EXPECT_FALSE(groupUsesCoordinate(volumeResult, 0, invertingVertexOriginal));
+    EXPECT_TRUE(groupUsesCoordinate(volumeResult, 0, invertingVertexSnapped));
+    ASSERT_EQ(2, volumeResult.groups[0].elements.size());
+    const Coordinate originalNormal = Geometry::normal(
+        Geometry::asTriV(mesh.groups[0].elements[0], mesh.coordinates));
+    const Coordinate snappedNormal = Geometry::normal(Geometry::asTriV(
+        volumeResult.groups[0].elements[0], volumeResult.coordinates));
+    EXPECT_LT(originalNormal * snappedNormal, 0.0);
+}
+
+TEST_F(SnapperTest, volumeGroupRelaxationDoesNotAffectSurfaceGroups)
+{
+    // Group 0 is a surface and group 1 a volume with identical geometry.
+    // Only the volume group may keep the inverting snap.
+    Mesh mesh = buildSnapInvertingPair("surface");
+    const Mesh volumeCopy = buildSnapInvertingPair("volume");
+    const CoordinateId offset = mesh.coordinates.size();
+    mesh.coordinates.insert(
+        mesh.coordinates.end(),
+        volumeCopy.coordinates.begin(), volumeCopy.coordinates.end());
+    Group volumeGroup = volumeCopy.groups[0];
+    for (Element& element : volumeGroup.elements) {
+        for (CoordinateId& vertex : element.vertices) {
+            vertex += offset;
+        }
+    }
+    mesh.groups.push_back(volumeGroup);
+
+    SnapperOptions options = invertingPairOptions();
+    options.volumeGroups = {1};
+    const Snapper snapper(mesh, options);
+    const Mesh result = snapper.getMesh();
+
+    EXPECT_EQ(
+        snapper.getCellsToStaircase(),
+        std::set<Cell>({Cell({0, 0, 0})}));
+    EXPECT_TRUE(groupUsesCoordinate(result, 0, invertingVertexOriginal));
+    EXPECT_FALSE(groupUsesCoordinate(result, 0, invertingVertexSnapped));
+    EXPECT_FALSE(groupUsesCoordinate(result, 1, invertingVertexOriginal));
+    EXPECT_TRUE(groupUsesCoordinate(result, 1, invertingVertexSnapped));
+}
+
 TEST_F(SnapperTest, acceptsForbiddenLengthBoundaryValues)
 {
     for (const double forbiddenLength : {0.0, 0.5}) {
