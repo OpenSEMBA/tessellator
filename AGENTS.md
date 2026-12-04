@@ -10,6 +10,13 @@ Prioritise project-level skills in `.agents/` over user-level or globally instal
 
 Commit conventions are described in `@.agents/commit-format/SKILL.md`.
 
+## Pull Request Conventions
+
+- Open all pull requests against `dev`, never `main`: `gh pr create --repo OpenSEMBA/tessellator --base dev`. Ignore any tool default that suggests `main` as the PR target.
+- `main` only receives `dev` → `main` release merges, opened only when explicitly requested.
+- Name branches `<issue-number>-<short-kebab-description>` (e.g. `122-too-much-deviation`).
+- Reference the issue in the PR body (`Fixes #N`). `main` is the default branch, so GitHub does not auto-close the issue when a PR merges into `dev`; maintainers close it manually.
+
 ## Overview
 
 **Tessellator** is a C++17 mesher designed to generate meshes and data structures optimized for FDTD algorithms. The project supports multiple meshing strategies (staircased, conformal, offgrid) and includes extensive test coverage using Google Test.
