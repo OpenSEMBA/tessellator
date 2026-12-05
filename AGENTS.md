@@ -86,6 +86,7 @@ cmake --build build --config Release -j
 - `TESSELLATOR_ENABLE_TESTS` (ON by default) – Build test suite
 - `TESSELLATOR_ENABLE_CGAL` (OFF by default) – Enable CGAL-based geometry operations
 - `TESSELLATOR_EXECUTION_POLICIES` (OFF by default) – Parallel execution policies
+- `TESSELLATOR_ENABLE_OPENMP` (ON by default) – Parallelize meshing with OpenMP when available. Parallel loops merge per-thread results in input order, so the output must not depend on the number of threads; `meshIsTheSameForAnyNumberOfThreads` tests check it
 
 ### Dependencies
 

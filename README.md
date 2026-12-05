@@ -21,6 +21,7 @@ When using presets, make sure to define the environment variable `VCPKG_ROOT` to
 The standard presets build without CGAL; use the `gnu-cgal` preset for the optional CGAL algorithms.
 The launcher application is enabled by default (`TESSELLATOR_ENABLE_APP=ON`) and
 requires VTK 7.1 or newer. CMake fails during configuration when the launcher is enabled but VTK is unavailable. To build the mesh library and its non-app tests without VTK, configure with `-DTESSELLATOR_ENABLE_APP=OFF`.
+Meshing runs in parallel with OpenMP when the compiler supports it (`TESSELLATOR_ENABLE_OPENMP=ON` by default); the output is the same for any number of threads. Set the `OMP_NUM_THREADS` environment variable to limit the threads, or configure with `-DTESSELLATOR_ENABLE_OPENMP=OFF` to build without OpenMP.
 
 For a clean build with the launcher enabled:
 
