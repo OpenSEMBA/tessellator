@@ -813,6 +813,47 @@ TEST_F(ConformalMesherTest, volumeGroupKeepsAllSnapsOnCellEdges)
     EXPECT_NO_THROW(checkNoCellsAreCrossed(result));
 }
 
+TEST_F(ConformalMesherTest, volumeSnapsInsideForbiddenEndSegments)
+{
+    // Unit cube whose x = 1 face is moved to x = 0.87. With
+    // forbiddenLength = 0.25 and edgePoints = 4, a surface snaps that face to
+    // x = 0.75, while a volume may use the end segment point x = 0.85.
+    Mesh input = buildCubeSurfaceMesh(1.0);
+    for (Coordinate& coordinate : input.coordinates) {
+        if (coordinate[X] == 1.0) {
+            coordinate[X] = 0.87;
+        }
+    }
+    const auto groupHasVertexWithX = [](const Mesh& mesh, double x) {
+        for (const Element& element : mesh.groups[0].elements) {
+            for (CoordinateId vertex : element.vertices) {
+                if (std::abs(mesh.coordinates[vertex][X] - x) < 1e-6) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    ConformalMesherOptions surfaceOptions;
+    surfaceOptions.snapperOptions.edgePoints = 4;
+    surfaceOptions.snapperOptions.forbiddenLength = 0.25;
+    const Mesh surface = ConformalMesher(input, surfaceOptions).mesh();
+    EXPECT_TRUE(groupHasVertexWithX(surface, 0.75));
+    EXPECT_FALSE(groupHasVertexWithX(surface, 0.85));
+    EXPECT_NO_THROW(checkNoCellsAreCrossed(surface));
+
+    ConformalMesherOptions volumeOptions = surfaceOptions;
+    volumeOptions.volumeGroups = {0};
+    const Mesh volume = ConformalMesher(input, volumeOptions).mesh();
+    ASSERT_FALSE(volume.groups[0].elements.empty());
+    EXPECT_TRUE(isAClosedTopology(volume.groups[0].elements));
+    EXPECT_TRUE(groupHasVertexWithX(volume, 0.85));
+    EXPECT_FALSE(groupHasVertexWithX(volume, 0.75));
+    EXPECT_NO_THROW(checkNoCellsAreCrossed(volume));
+    EXPECT_NO_THROW(checkNoNullAreasExist(volume));
+}
+
 TEST_F(ConformalMesherTest, staircasesLinearVolumeDegeneration)
 {
     Mesh input = buildCubeSurfaceMesh(1.0);
