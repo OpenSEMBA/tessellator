@@ -415,6 +415,76 @@ TEST_F(ConformalMesherTest, marksCellsWithInconsistentlyOrientedSurfaces)
         std::set<Cell>({Cell({0, 0, 0})}));
 }
 
+TEST_F(ConformalMesherTest, marksCellsNextToPartiallyFilledFaces)
+{
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(1.0);
+    mesh.coordinates = {
+        Relative({0.0, 0.0, 1.0}),
+        Relative({1.0, 0.0, 1.0}),
+        Relative({1.0, 1.0, 1.0}),
+    };
+    // Half of the face at z = 1 of cells (0, 0, 0) and (0, 0, 1).
+    mesh.groups = {Group("surface", {Element({0, 1, 2})})};
+
+    EXPECT_EQ(
+        ConformalMesher::cellsWithPartiallyFilledFaces(mesh),
+        std::set<Cell>({Cell({0, 0, 0}), Cell({0, 0, 1})}));
+}
+
+TEST_F(ConformalMesherTest, doesNotMarkCellsNextToFilledFaces)
+{
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(1.0);
+    mesh.coordinates = {
+        Relative({0.0, 0.0, 1.0}),
+        Relative({1.0, 0.0, 1.0}),
+        Relative({1.0, 1.0, 1.0}),
+        Relative({0.0, 1.0, 1.0}),
+        Relative({0.0, 0.0, 0.5}),
+        Relative({1.0, 0.0, 0.5}),
+        Relative({1.0, 1.0, 0.5}),
+    };
+    mesh.groups = {Group("surface", {
+        // The face at z = 1 filled by two triangles.
+        Element({0, 1, 2}),
+        Element({0, 2, 3}),
+        // Inside the cell, not in a face.
+        Element({4, 5, 6}),
+    })};
+
+    EXPECT_TRUE(ConformalMesher::cellsWithPartiallyFilledFaces(mesh).empty());
+}
+
+TEST_F(ConformalMesherTest, canStructurePartiallyFilledFaces)
+{
+    Mesh input;
+    input.grid = utils::GridTools::buildCartesianGrid(0.0, 3.0, 4);
+    input.coordinates = {
+        Coordinate({0.0, 0.0, 1.0}),
+        Coordinate({2.0, 0.0, 1.0}),
+        Coordinate({0.0, 2.0, 1.0}),
+    };
+    // Fills the face of cell column (0, 0) and half of (1, 0) and (0, 1).
+    input.groups = {Group("surface", {Element({0, 1, 2})})};
+
+    const auto partiallyFilledFaces = [](Mesh mesh) {
+        mesh.coordinates = utils::GridTools{mesh.grid}.absoluteToRelative(mesh.coordinates);
+        return ConformalMesher::cellsWithPartiallyFilledFaces(mesh);
+    };
+
+    ConformalMesherOptions options;
+    options.compress = false;
+    const Mesh conformal = ConformalMesher(input, options).mesh();
+    EXPECT_FALSE(partiallyFilledFaces(conformal).empty());
+
+    options.avoidPartiallyFilledFaces = true;
+    const Mesh structured = ConformalMesher(input, options).mesh();
+    EXPECT_NE(0, structured.countElems());
+    EXPECT_TRUE(partiallyFilledFaces(structured).empty());
+    EXPECT_EQ(0, countMeshElementsIf(structured, isTriangle));
+}
+
 TEST_F(ConformalMesherTest, doesNotMarkCellsWithBackToBackStructuredQuads)
 {
     // A thin wall staircases into two coincident quads facing opposite ways.
@@ -1069,6 +1139,35 @@ TEST_F(ConformalMesherTest, plateWithHole)
         EXPECT_FALSE(occupied.empty());
         EXPECT_TRUE(isHalfTurnSymmetric(occupied, mesh.grid));
     }
+}
+
+TEST_F(ConformalMesherTest, plateWithHoleCanAvoidPartiallyFilledFaces)
+{
+    // The plate lies in the grid plane z = 0, so the cell faces along the
+    // hole are only partially covered unless they are structured.
+    const std::string inputFilename =
+        "testData/cases/plateWithHole/plate_with_hole.stl";
+    Mesh inputMesh = vtkIO::readInputMesh(inputFilename);
+    inputMesh.grid[X] = utils::GridTools::linspace(0.0, 100.0, 21);
+    inputMesh.grid[Y] = utils::GridTools::linspace(0.0, 100.0, 21);
+    inputMesh.grid[Z] = utils::GridTools::linspace(-10.0, 10.0, 3);
+
+    ConformalMesherOptions options;
+    options.compress = false;
+
+    const auto toRelative = [](Mesh mesh) {
+        mesh.coordinates = utils::GridTools{mesh.grid}.absoluteToRelative(mesh.coordinates);
+        return mesh;
+    };
+
+    const Mesh conformal = toRelative(ConformalMesher(inputMesh, options).mesh());
+    EXPECT_FALSE(ConformalMesher::cellsWithPartiallyFilledFaces(conformal).empty());
+
+    options.avoidPartiallyFilledFaces = true;
+    const Mesh structured = toRelative(ConformalMesher(inputMesh, options).mesh());
+    ASSERT_NE(0, structured.countElems());
+    EXPECT_TRUE(ConformalMesher::cellsWithPartiallyFilledFaces(structured).empty());
+    EXPECT_TRUE(ConformalMesher::findNonConformalCells(structured).empty());
 }
 
 TEST_F(ConformalMesherTest, alhambraWithEdgePointsHasNoNonConformalCells)

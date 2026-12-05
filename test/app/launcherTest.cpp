@@ -470,6 +470,36 @@ TEST_F(LauncherTest, conformalMesherDefaults)
 
     EXPECT_TRUE(conformal.getOptions().compress);
     EXPECT_TRUE(conformal.getOptions().mergeAxisAlignedTriangles);
+    EXPECT_FALSE(conformal.getOptions().avoidPartiallyFilledFaces);
+}
+
+TEST_F(LauncherTest, parsesConformalAvoidPartiallyFilledFacesOption)
+{
+    meshlib::Mesh meshMock;
+    meshMock.grid = {
+        std::vector<double>{0, 1},
+        std::vector<double>{0, 1},
+        std::vector<double>{0, 1}
+    };
+    ObjectDefinition object;
+
+    const nlohmann::json enabled = {
+        {"mesher", {
+            {"type", "conformal"},
+            {"options", {{"avoidPartiallyFilledFaces", true}}}
+        }}
+    };
+    auto mesher = buildMesher(meshMock, enabled, object);
+    EXPECT_TRUE(dynamic_cast<meshlib::meshers::ConformalMesher&>(*mesher)
+        .getOptions().avoidPartiallyFilledFaces);
+
+    const nlohmann::json invalid = {
+        {"mesher", {
+            {"type", "conformal"},
+            {"options", {{"avoidPartiallyFilledFaces", "yes"}}}
+        }}
+    };
+    EXPECT_THROW(buildMesher(meshMock, invalid, object), std::runtime_error);
 }
 
 TEST_F(LauncherTest, conformalTriangleMergingCanBeDisabled)
