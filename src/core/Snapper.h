@@ -41,7 +41,11 @@ private:
 		const utils::GridTools& gT,
 		const Coordinates* preferredCoordinates = nullptr) const;
 
-	std::pair<Coordinates, std::map<Coordinate, std::set<LinV>>> buildListOfValidSolverPoints() const;
+	// For volume coordinates (issue #30) the list also contains points inside
+	// the end segments excluded by forbiddenLength.
+	std::pair<Coordinates, std::map<Coordinate, std::set<LinV>>> buildListOfValidSolverPoints(
+		bool forVolume = false) const;
+	std::vector<bool> findVolumeOnlyCoordinates() const;
 
 
 	void snap();

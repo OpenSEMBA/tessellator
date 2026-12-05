@@ -23,6 +23,27 @@ using namespace utils::meshTools;
 
 namespace {
 
+std::size_t countVerticesOutsideCellEdges(const Mesh& mesh, GroupId groupId)
+{
+    auto isOnGridPlane = [&](Axis axis, double value) {
+        return std::any_of(
+            mesh.grid[axis].begin(), mesh.grid[axis].end(),
+            [&](double plane) { return std::abs(plane - value) < 1e-9; });
+    };
+    std::set<CoordinateId> vertices;
+    for (const Element& element : mesh.groups[groupId].elements) {
+        vertices.insert(element.vertices.begin(), element.vertices.end());
+    }
+    return std::count_if(
+        vertices.begin(), vertices.end(), [&](CoordinateId vertex) {
+            std::size_t planes = 0;
+            for (Axis axis : {X, Y, Z}) {
+                planes += isOnGridPlane(axis, mesh.coordinates[vertex][axis]);
+            }
+            return planes < 2;
+        });
+}
+
 bool hasMixedSurfaceAndLowerDimensionalElements(const Mesh& mesh)
 {
     utils::GridTools gridTools(mesh.grid);
@@ -754,6 +775,83 @@ TEST_F(ConformalMesherTest, staircasesPlanarVolumeDegeneration)
 
     EXPECT_GT(countMeshElementsIf(result, isQuad), 0);
     EXPECT_NO_THROW(checkNoCellsAreCrossed(result));
+}
+
+TEST_F(ConformalMesherTest, volumeGroupKeepsAllSnapsOnCellEdges)
+{
+    // A generic tetrahedron spanning several cells. Snapping its sliced shell
+    // produces triangles with unsafe adjacency/normals. For surfaces those
+    // snaps are rolled back, leaving vertices inside cell faces. A marked
+    // volume keeps every snap, so all of its vertices end on cell edges.
+    Mesh input;
+    input.grid = utils::GridTools::buildCartesianGrid(-1.0, 2.0, 4);
+    input.coordinates = {
+        Coordinate({1.341, 1.737, 0.163}),
+        Coordinate({0.235, -0.097, 0.361}),
+        Coordinate({1.242, 0.724, 0.159}),
+        Coordinate({0.843, 1.170, 1.657}),
+    };
+    input.groups = {Group("volume", {
+        Element({0, 2, 1}),
+        Element({0, 1, 3}),
+        Element({1, 2, 3}),
+        Element({0, 3, 2}),
+    })};
+    ConformalMesherOptions options;
+    options.volumeGroups = {0};
+    options.snapperOptions.edgePoints = 4;
+    options.snapperOptions.forbiddenLength = 0.25;
+
+    const Mesh result = ConformalMesher(input, options).mesh();
+
+    ASSERT_FALSE(result.groups[0].elements.empty());
+    EXPECT_TRUE(isAClosedTopology(result.groups[0].elements));
+    EXPECT_EQ(
+        result.groups[0].elements.size(),
+        countMeshElementsIf(result, isTriangle));
+    EXPECT_EQ(0, countVerticesOutsideCellEdges(result, 0));
+    EXPECT_NO_THROW(checkNoCellsAreCrossed(result));
+}
+
+TEST_F(ConformalMesherTest, volumeSnapsInsideForbiddenEndSegments)
+{
+    // Unit cube whose x = 1 face is moved to x = 0.87. With
+    // forbiddenLength = 0.25 and edgePoints = 4, a surface snaps that face to
+    // x = 0.75, while a volume may use the end segment point x = 0.85.
+    Mesh input = buildCubeSurfaceMesh(1.0);
+    for (Coordinate& coordinate : input.coordinates) {
+        if (coordinate[X] == 1.0) {
+            coordinate[X] = 0.87;
+        }
+    }
+    const auto groupHasVertexWithX = [](const Mesh& mesh, double x) {
+        for (const Element& element : mesh.groups[0].elements) {
+            for (CoordinateId vertex : element.vertices) {
+                if (std::abs(mesh.coordinates[vertex][X] - x) < 1e-6) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    ConformalMesherOptions surfaceOptions;
+    surfaceOptions.snapperOptions.edgePoints = 4;
+    surfaceOptions.snapperOptions.forbiddenLength = 0.25;
+    const Mesh surface = ConformalMesher(input, surfaceOptions).mesh();
+    EXPECT_TRUE(groupHasVertexWithX(surface, 0.75));
+    EXPECT_FALSE(groupHasVertexWithX(surface, 0.85));
+    EXPECT_NO_THROW(checkNoCellsAreCrossed(surface));
+
+    ConformalMesherOptions volumeOptions = surfaceOptions;
+    volumeOptions.volumeGroups = {0};
+    const Mesh volume = ConformalMesher(input, volumeOptions).mesh();
+    ASSERT_FALSE(volume.groups[0].elements.empty());
+    EXPECT_TRUE(isAClosedTopology(volume.groups[0].elements));
+    EXPECT_TRUE(groupHasVertexWithX(volume, 0.85));
+    EXPECT_FALSE(groupHasVertexWithX(volume, 0.75));
+    EXPECT_NO_THROW(checkNoCellsAreCrossed(volume));
+    EXPECT_NO_THROW(checkNoNullAreasExist(volume));
 }
 
 TEST_F(ConformalMesherTest, staircasesLinearVolumeDegeneration)

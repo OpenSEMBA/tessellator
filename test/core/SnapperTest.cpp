@@ -8,6 +8,7 @@
 #include "utils/MeshTools.h"
 
 #include <algorithm>
+#include <array>
 
 
 #if APP_LOADED
@@ -208,6 +209,241 @@ TEST_F(SnapperTest, rejectsSnapsThatInvertIncidentTriangles)
     EXPECT_EQ(
         snapper.getCellsToStaircase(),
         std::set<Cell>({Cell({0, 0, 0})}));
+}
+
+namespace {
+
+// Same fixture as rejectsSnapsThatInvertIncidentTriangles: snapping vertex 0
+// from (0.328, 0.499) to the cell edge point (0, 0.45) flips the normal of
+// triangle {0, 1, 2} and breaks its orientation against triangle {1, 0, 3}.
+const Coordinate invertingVertexOriginal({0.328, 0.499, 0.0});
+const Coordinate invertingVertexSnapped({0.0, 0.45, 0.0});
+
+Mesh buildSnapInvertingPair(const std::string& groupName)
+{
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(1.0);
+    mesh.coordinates = {
+        invertingVertexOriginal,
+        Relative({0.206, 0.935, 0.0}),
+        Relative({0.355, 0.190, 0.0}),
+        Relative({0.466, 0.718, 0.0}),
+    };
+    mesh.groups = {Group(groupName, {
+        Element({0, 1, 2}),
+        Element({1, 0, 3}),
+    })};
+    return mesh;
+}
+
+bool groupUsesCoordinate(
+    const Mesh& mesh, GroupId groupId, const Coordinate& position)
+{
+    for (const Element& element : mesh.groups[groupId].elements) {
+        for (CoordinateId vertex : element.vertices) {
+            if ((mesh.coordinates[vertex] - position).norm() < 1e-9) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+SnapperOptions invertingPairOptions()
+{
+    SnapperOptions options;
+    options.edgePoints = 4;
+    options.forbiddenLength = 0.25;
+    return options;
+}
+
+} // namespace
+
+TEST_F(SnapperTest, volumeGroupKeepsSnapsThatInvertIncidentTriangles)
+{
+    const Mesh mesh = buildSnapInvertingPair("volume");
+
+    const Snapper surfaceSnapper(mesh, invertingPairOptions());
+    EXPECT_EQ(
+        surfaceSnapper.getCellsToStaircase(),
+        std::set<Cell>({Cell({0, 0, 0})}));
+    EXPECT_TRUE(groupUsesCoordinate(
+        surfaceSnapper.getMesh(), 0, invertingVertexOriginal));
+    EXPECT_FALSE(groupUsesCoordinate(
+        surfaceSnapper.getMesh(), 0, invertingVertexSnapped));
+
+    SnapperOptions volumeOptions = invertingPairOptions();
+    volumeOptions.volumeGroups = {0};
+    const Snapper volumeSnapper(mesh, volumeOptions);
+    const Mesh volumeResult = volumeSnapper.getMesh();
+    EXPECT_TRUE(volumeSnapper.getCellsToStaircase().empty());
+    EXPECT_FALSE(groupUsesCoordinate(volumeResult, 0, invertingVertexOriginal));
+    EXPECT_TRUE(groupUsesCoordinate(volumeResult, 0, invertingVertexSnapped));
+    ASSERT_EQ(2, volumeResult.groups[0].elements.size());
+    const Coordinate originalNormal = Geometry::normal(
+        Geometry::asTriV(mesh.groups[0].elements[0], mesh.coordinates));
+    const Coordinate snappedNormal = Geometry::normal(Geometry::asTriV(
+        volumeResult.groups[0].elements[0], volumeResult.coordinates));
+    EXPECT_LT(originalNormal * snappedNormal, 0.0);
+}
+
+TEST_F(SnapperTest, volumeGroupRelaxationDoesNotAffectSurfaceGroups)
+{
+    // Group 0 is a surface and group 1 a volume with identical geometry.
+    // Only the volume group may keep the inverting snap.
+    Mesh mesh = buildSnapInvertingPair("surface");
+    const Mesh volumeCopy = buildSnapInvertingPair("volume");
+    const CoordinateId offset = mesh.coordinates.size();
+    mesh.coordinates.insert(
+        mesh.coordinates.end(),
+        volumeCopy.coordinates.begin(), volumeCopy.coordinates.end());
+    Group volumeGroup = volumeCopy.groups[0];
+    for (Element& element : volumeGroup.elements) {
+        for (CoordinateId& vertex : element.vertices) {
+            vertex += offset;
+        }
+    }
+    mesh.groups.push_back(volumeGroup);
+
+    SnapperOptions options = invertingPairOptions();
+    options.volumeGroups = {1};
+    const Snapper snapper(mesh, options);
+    const Mesh result = snapper.getMesh();
+
+    EXPECT_EQ(
+        snapper.getCellsToStaircase(),
+        std::set<Cell>({Cell({0, 0, 0})}));
+    EXPECT_TRUE(groupUsesCoordinate(result, 0, invertingVertexOriginal));
+    EXPECT_FALSE(groupUsesCoordinate(result, 0, invertingVertexSnapped));
+    EXPECT_FALSE(groupUsesCoordinate(result, 1, invertingVertexOriginal));
+    EXPECT_TRUE(groupUsesCoordinate(result, 1, invertingVertexSnapped));
+}
+
+namespace {
+
+// With forbiddenLength = 0.25 and edgePoints = 4 the surface solver points
+// along a cell edge are {0, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 1}. Volumes
+// continue the 0.1 lattice into the end segments: {0.05, 0.15, 0.85, 0.95}.
+SnapperOptions endSegmentOptions()
+{
+    SnapperOptions options;
+    options.edgePoints = 4;
+    options.forbiddenLength = 0.25;
+    return options;
+}
+
+// Snaps a node placed at (x, 0, 0) on a cell edge. Group 0 is a surface and
+// group 1 a volume (if declared), each owning its own copy of the node.
+std::pair<double, double> snapOnCellEdge(double x, bool declareVolume)
+{
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(1.0);
+    mesh.coordinates = { Relative({ x, 0.0, 0.0 }), Relative({ x, 0.0, 0.0 }) };
+    mesh.groups = {
+        Group("surface", { Element({ 0 }, Element::Type::Node) }),
+        Group("volume", { Element({ 1 }, Element::Type::Node) }),
+    };
+    SnapperOptions options = endSegmentOptions();
+    if (declareVolume) {
+        options.volumeGroups = { 1 };
+    }
+    const Mesh result = Snapper(mesh, options).getMesh();
+    const auto snappedX = [&](GroupId g) {
+        return result.coordinates[result.groups[g].elements[0].vertices[0]][X];
+    };
+    return { snappedX(0), snappedX(1) };
+}
+
+bool isInForbiddenEndSegment(double x)
+{
+    return (x > 1e-9 && x < 0.25 - 1e-9) || (x > 0.75 + 1e-9 && x < 1.0 - 1e-9);
+}
+
+} // namespace
+
+TEST_F(SnapperTest, volumeGroupSnapsInsideForbiddenEndSegments)
+{
+    // {position, expected surface snap, expected volume snap}
+    const std::vector<std::array<double, 3>> cases = {
+        { 0.07, 0.00, 0.05 },
+        { 0.16, 0.25, 0.15 },
+        { 0.36, 0.35, 0.35 }, // Inner points are unchanged.
+        { 0.88, 1.00, 0.85 },
+        { 0.97, 1.00, 0.95 },
+        // Closer than half a step to a corner: volumes snap to the corner
+        // instead of creating a degenerate edge segment.
+        { 0.02, 0.00, 0.00 },
+        { 0.99, 1.00, 1.00 },
+    };
+    for (const auto& [position, expectedSurface, expectedVolume] : cases) {
+        SCOPED_TRACE("position=" + std::to_string(position));
+        const auto [surfaceX, volumeX] = snapOnCellEdge(position, true);
+        EXPECT_NEAR(expectedSurface, surfaceX, 1e-9);
+        EXPECT_NEAR(expectedVolume, volumeX, 1e-9);
+    }
+}
+
+TEST_F(SnapperTest, surfaceKeepsForbiddenEndSegmentsWithoutVolumeGroups)
+{
+    // Without declared volumes, both groups keep the surface restriction.
+    for (const double position : { 0.07, 0.16, 0.88, 0.97 }) {
+        SCOPED_TRACE("position=" + std::to_string(position));
+        const auto [first, second] = snapOnCellEdge(position, false);
+        EXPECT_FALSE(isInForbiddenEndSegment(first)) << first;
+        EXPECT_FALSE(isInForbiddenEndSegment(second)) << second;
+        EXPECT_NEAR(first, second, 1e-9);
+    }
+}
+
+TEST_F(SnapperTest, coordinateSharedWithSurfaceKeepsSurfaceRestriction)
+{
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(1.0);
+    mesh.coordinates = { Relative({ 0.16, 0.0, 0.0 }) };
+    mesh.groups = {
+        Group("surface", { Element({ 0 }, Element::Type::Node) }),
+        Group("volume", { Element({ 0 }, Element::Type::Node) }),
+    };
+    SnapperOptions options = endSegmentOptions();
+    options.volumeGroups = { 1 };
+
+    const Mesh result = Snapper(mesh, options).getMesh();
+
+    for (GroupId g : { 0, 1 }) {
+        EXPECT_NEAR(0.25,
+            result.coordinates[result.groups[g].elements[0].vertices[0]][X],
+            1e-9);
+    }
+}
+
+TEST_F(SnapperTest, surfaceInteriorPointsDoNotReuseVolumeOnlySnaps)
+{
+    // A volume coordinate on the cell edge snaps to (0.15, 0, 0), which is
+    // forbidden for surfaces. A nearby interior surface point must not reuse
+    // it, while an interior volume point at the same place may.
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(1.0);
+    mesh.coordinates = {
+        Relative({ 0.16, 0.00, 0.00 }), // Volume, on cell edge.
+        Relative({ 0.18, 0.02, 0.02 }), // Surface, cell interior.
+        Relative({ 0.18, 0.02, 0.02 }), // Volume, cell interior.
+    };
+    mesh.groups = {
+        Group("surface", { Element({ 1 }, Element::Type::Node) }),
+        Group("volume", { Element({ 0 }, Element::Type::Node) }),
+        Group("volumeInterior", { Element({ 2 }, Element::Type::Node) }),
+    };
+    SnapperOptions options = endSegmentOptions();
+    options.volumeGroups = { 1, 2 };
+
+    const Mesh result = Snapper(mesh, options).getMesh();
+
+    const auto snapped = [&](GroupId g) {
+        return result.coordinates[result.groups[g].elements[0].vertices[0]];
+    };
+    EXPECT_LT((snapped(0) - Coordinate({ 0.25, 0.0, 0.0 })).norm(), 1e-9);
+    EXPECT_LT((snapped(1) - Coordinate({ 0.15, 0.0, 0.0 })).norm(), 1e-9);
+    EXPECT_LT((snapped(2) - Coordinate({ 0.15, 0.0, 0.0 })).norm(), 1e-9);
 }
 
 TEST_F(SnapperTest, acceptsForbiddenLengthBoundaryValues)
