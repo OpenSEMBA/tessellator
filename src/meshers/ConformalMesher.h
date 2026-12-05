@@ -25,6 +25,8 @@ public:
     static std::set<Cell> cellsWithMoreThanAPathPerFace(const Mesh& mesh);
     static std::set<Cell> cellsContainingNodeOrLineElements(const Mesh& mesh);
     static std::set<Cell> cellsWithInvalidSurfaceOrientations(const Mesh& mesh);
+    // Cells next to a cell face that surfaces lying in it cover only partially.
+    static std::set<Cell> cellsWithPartiallyFilledFaces(const Mesh& mesh);
     static std::set<Cell> cellsSharedByGroups(
         const Mesh& mesh, const std::set<GroupId>& ignoredGroups = {});
     static std::set<Cell> cellsWithInteriorDisconnectedPatches(const Mesh& mesh);
@@ -40,6 +42,7 @@ private:
     ConformalMesherOptions opts_;
 
     void process(Mesh& mesh) const {};
+    std::set<Cell> findCellsToStructure(const Mesh& mesh) const;
 };
 
 }
