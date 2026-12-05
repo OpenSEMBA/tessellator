@@ -478,7 +478,7 @@ TEST_F(ConformalMesherTest, canStructurePartiallyFilledFaces)
     const Mesh conformal = ConformalMesher(input, options).mesh();
     EXPECT_FALSE(partiallyFilledFaces(conformal).empty());
 
-    options.avoidPartiallyFilledFaces = true;
+    options.fillCellFaces = true;
     const Mesh structured = ConformalMesher(input, options).mesh();
     EXPECT_NE(0, structured.countElems());
     EXPECT_TRUE(partiallyFilledFaces(structured).empty());
@@ -1141,7 +1141,7 @@ TEST_F(ConformalMesherTest, plateWithHole)
     }
 }
 
-TEST_F(ConformalMesherTest, plateWithHoleCanAvoidPartiallyFilledFaces)
+TEST_F(ConformalMesherTest, plateWithHoleCanFillCellFaces)
 {
     // The plate lies in the grid plane z = 0, so the cell faces along the
     // hole are only partially covered unless they are structured.
@@ -1163,7 +1163,7 @@ TEST_F(ConformalMesherTest, plateWithHoleCanAvoidPartiallyFilledFaces)
     const Mesh conformal = toRelative(ConformalMesher(inputMesh, options).mesh());
     EXPECT_FALSE(ConformalMesher::cellsWithPartiallyFilledFaces(conformal).empty());
 
-    options.avoidPartiallyFilledFaces = true;
+    options.fillCellFaces = true;
     const Mesh structured = toRelative(ConformalMesher(inputMesh, options).mesh());
     ASSERT_NE(0, structured.countElems());
     EXPECT_TRUE(ConformalMesher::cellsWithPartiallyFilledFaces(structured).empty());

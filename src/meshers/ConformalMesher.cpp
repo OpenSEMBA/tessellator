@@ -1176,7 +1176,7 @@ std::set<Cell> ConformalMesher::cellsWithPartiallyFilledFaces(const Mesh& mesh)
 std::set<Cell> ConformalMesher::findCellsToStructure(const Mesh& mesh) const
 {
     auto result = findNonConformalCells(mesh);
-    if (opts_.avoidPartiallyFilledFaces) {
+    if (opts_.fillCellFaces) {
         result = mergeCellSets(result, cellsWithPartiallyFilledFaces(mesh));
     }
     return result;
