@@ -20,6 +20,7 @@
 #include <numeric>
 #include <optional>
 #include <sstream>
+#include <tuple>
 
 namespace meshlib::meshers {
 
@@ -1104,6 +1105,83 @@ void ConformalMesher::consolidateGridFaceTriangles(
     }
 }
 
+std::set<Cell> ConformalMesher::cellsWithPartiallyFilledFaces(const Mesh& mesh)
+{
+    // Areas are measured in relative coordinates, where a cell face has area 1.
+    constexpr double areaTolerance = 1e-6;
+    using FaceKey = std::tuple<GroupId, Axis, CellDir, CellDir, CellDir, int>;
+    std::map<FaceKey, double> coveredArea;
+
+    const auto triangleArea = [](const Relative& a, const Relative& b, const Relative& c) {
+        return 0.5 * ((b - a) ^ (c - a)).norm();
+    };
+
+    for (GroupId groupId = 0; groupId < mesh.groups.size(); ++groupId) {
+        for (const Element& element : mesh.groups[groupId].elements) {
+            if (!element.isTriangle() && !element.isQuad()) {
+                continue;
+            }
+            const auto& v = element.vertices;
+            for (Axis axis : {X, Y, Z}) {
+                const RelativeDir plane = std::round(mesh.coordinates[v[0]][axis]);
+                const bool liesInPlane = std::all_of(v.begin(), v.end(),
+                    [&](CoordinateId vertex) {
+                        return GridTools::approxDir(mesh.coordinates[vertex][axis], plane);
+                    });
+                if (!liesInPlane) {
+                    continue;
+                }
+
+                Relative centroid;
+                for (CoordinateId vertex : v) {
+                    centroid += mesh.coordinates[vertex] / static_cast<double>(v.size());
+                }
+                const Axis first = (axis + 1) % 3;
+                const Axis second = (axis + 2) % 3;
+                const Relative normal = (mesh.coordinates[v[1]] - mesh.coordinates[v[0]])
+                    ^ (mesh.coordinates[v[2]] - mesh.coordinates[v[0]]);
+                double area = triangleArea(
+                    mesh.coordinates[v[0]], mesh.coordinates[v[1]], mesh.coordinates[v[2]]);
+                if (element.isQuad()) {
+                    area += triangleArea(
+                        mesh.coordinates[v[0]], mesh.coordinates[v[2]], mesh.coordinates[v[3]]);
+                }
+                const FaceKey key{groupId, axis, static_cast<CellDir>(plane),
+                    GridTools::toCellDir(centroid[first]),
+                    GridTools::toCellDir(centroid[second]),
+                    normal[axis] >= 0.0 ? 1 : -1};
+                coveredArea[key] += area;
+                break;
+            }
+        }
+    }
+
+    std::set<Cell> result;
+    for (const auto& [key, area] : coveredArea) {
+        if (area <= areaTolerance || area >= 1.0 - areaTolerance) {
+            continue;
+        }
+        const auto& [groupId, axis, plane, firstIndex, secondIndex, sign] = key;
+        Cell cell;
+        cell[(axis + 1) % 3] = firstIndex;
+        cell[(axis + 2) % 3] = secondIndex;
+        for (CellDir side : {plane - 1, plane}) {
+            cell[axis] = side;
+            result.insert(cell);
+        }
+    }
+    return result;
+}
+
+std::set<Cell> ConformalMesher::findCellsToStructure(const Mesh& mesh) const
+{
+    auto result = findNonConformalCells(mesh);
+    if (opts_.avoidPartiallyFilledFaces) {
+        result = mergeCellSets(result, cellsWithPartiallyFilledFaces(mesh));
+    }
+    return result;
+}
+
 Mesh ConformalMesher::mesh() const 
 {
     const auto slicingGrid{ buildSlicingGrid(originalGrid_, enlargedGrid_) };
@@ -1154,7 +1232,7 @@ Mesh ConformalMesher::mesh() const
     logNumberOfTriangles(countMeshElementsIf(res, isTriangle));
 
     // Find cells which break conformal FDTD rules.
-    auto nonConformalCells = findNonConformalCells(res);
+    auto nonConformalCells = findCellsToStructure(res);
     nonConformalCells = mergeCellSets(
         nonConformalCells, snapper.getCellsToStaircase());
     nonConformalCells = mergeCellSets(
@@ -1176,7 +1254,7 @@ Mesh ConformalMesher::mesh() const
     logNumberOfTriangles(countMeshElementsIf(res, isTriangle));
 
     // Find cells which break conformal FDTD rules after selective structuring.
-    nonConformalCells = findNonConformalCells(res);
+    nonConformalCells = findCellsToStructure(res);
     log("Non-conformal cells found after Selective Structuring: " + std::to_string(nonConformalCells.size()), 1);
 
     // Structuring a cell can break the rules in its neighbors, so structure
@@ -1222,7 +1300,7 @@ Mesh ConformalMesher::mesh() const
             RedundancyCleaner::removeGeometricallyOverlappedDimensionOneAndLowerElements(res);
             RedundancyCleaner::cleanCoords(res);
         }
-        nonConformalCells = findNonConformalCells(res);
+        nonConformalCells = findCellsToStructure(res);
     }
     if (!nonConformalCells.empty()) {
         log("WARNING: non-conformal cells remain after restructuring: "
