@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <queue>
 
 #include "types/Mesh.h"
 #include "utils/GridTools.h"
+#include "utils/Parallel.h"
 
 namespace meshlib::core {
 
@@ -272,16 +274,42 @@ std::vector<Element> Compressor::compressSurfaces_(
         signDirSurfs[std::make_pair(gridSurface,
                                     std::make_pair(sign, direction))].push_back(s);
     }
-    for (std::map<std::pair<CellDir, SignedAxis>,
-                  std::vector<ElementId>>::const_iterator
-         it = signDirSurfs.begin(); it != signDirSurfs.end(); ++it) {
+    // Connected components of each plane, in the order they are emitted.
+    struct Component {
+        SignedAxis signDir;
+        std::vector<Element> surfaces;
+        std::vector<PlaneSurface> rectangles;
+    };
+    std::vector<Component> components;
+    for (auto& [planeAndDirection, ids] : signDirSurfs) {
         std::vector<Element> auxElems;
-        auxElems.reserve(it->second.size());
-        for (std::size_t i = 0; i < it->second.size(); i++) {
-            auxElems.push_back(std::move(surfaces[it->second[i]]));
+        auxElems.reserve(ids.size());
+        for (const ElementId id : ids) {
+            auxElems.push_back(std::move(surfaces[id]));
         }
-        std::vector<Element> compressedSurfaces =
-            compressSurfacesWithSameNormal_(coords, it->first.second, auxElems);
+        for (const auto& component : connectedComponents_(auxElems)) {
+            Component c;
+            c.signDir = planeAndDirection.second;
+            c.surfaces.reserve(component.size());
+            for (const ElementId s : component) {
+                c.surfaces.push_back(auxElems[s]);
+            }
+            components.push_back(std::move(c));
+        }
+    }
+
+    // Finding the rectangles only reads the coordinates, so the components
+    // are independent.
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (std::int64_t c = 0; c < static_cast<std::int64_t>(components.size()); ++c) {
+        components[c].rectangles =
+            maximalRectanglesOf_(coords, components[c].signDir, components[c].surfaces);
+    }
+
+    // New coordinates are added in the order of the components, as one loop would.
+    for (const Component& c : components) {
+        const std::vector<Element> compressedSurfaces =
+            buildSurfacesFromRectangles_(coords, c.signDir, c.surfaces, c.rectangles);
         result.insert(result.end(), compressedSurfaces.begin(), compressedSurfaces.end());
     }
     return result;
@@ -292,8 +320,23 @@ std::vector<Element> Compressor::compressSurfacesWithSameNormal_(
         const SignedAxis& signedDir,
         const std::vector<Element>& surfaces) {
     std::vector<Element> result;
+    for (const std::vector<ElementId>& component : connectedComponents_(surfaces)) {
+        std::vector<Element> connectedSurfaces;
+        connectedSurfaces.reserve(component.size());
+        for (const ElementId s : component) {
+            connectedSurfaces.push_back(surfaces[s]);
+        }
+        std::vector<Element> compressedSurfaces =
+            compressConnectedSurfaces_(coords, signedDir, connectedSurfaces);
+        result.insert(result.end(), compressedSurfaces.begin(), compressedSurfaces.end());
+    }
+    return result;
+}
+
+std::vector<std::vector<ElementId>> Compressor::connectedComponents_(
+        const std::vector<Element>& surfaces) {
     if (surfaces.empty()) {
-        return result;
+        return {};
     }
 
     struct EdgeRecord {
@@ -368,28 +411,24 @@ std::vector<Element> Compressor::compressSurfacesWithSameNormal_(
         components[componentIndex[root]].push_back(s);
     }
 
-    for (const std::vector<ElementId>& component : components) {
-        std::vector<Element> connectedSurfaces;
-        connectedSurfaces.reserve(component.size());
-        for (const ElementId s : component) {
-            connectedSurfaces.push_back(surfaces[s]);
-        }
-        std::vector<Element> compressedSurfaces =
-            compressConnectedSurfaces_(coords, signedDir, connectedSurfaces);
-        result.insert(result.end(), compressedSurfaces.begin(), compressedSurfaces.end());
-    }
-    return result;
+    return components;
 }
 
 std::vector<Element> Compressor::compressConnectedSurfaces_(
         std::vector<Relative>& coords,
         const SignedAxis& signDir,
         const std::vector<Element>& surfs) {
-    std::vector<Element> result;
+    return buildSurfacesFromRectangles_(
+        coords, signDir, surfs, maximalRectanglesOf_(coords, signDir, surfs));
+}
+
+std::vector<PlaneSurface> Compressor::maximalRectanglesOf_(
+        const std::vector<Relative>& coords,
+        const SignedAxis& signDir,
+        const std::vector<Element>& surfs) {
     Axis d = signDir.second;
     Axis d1 = (d + 1) % 3;
     Axis d2 = (d + 2) % 3;
-    CellDir plane = utils::GridTools::toCell(coords[surfs[0].vertices[0]])(d);
     std::set<PlaneSurfel> surfels;
     for (std::size_t s = 0; s < surfs.size(); s++) {
         std::pair<PlanePoint, PlanePoint> fullSurfacePoints;
@@ -412,7 +451,19 @@ std::vector<Element> Compressor::compressConnectedSurfaces_(
             }
         }
     }
-    std::vector<PlaneSurface> maximalRectangles = compressSurfelsIntoMaximalRectangles_(surfels);
+    return compressSurfelsIntoMaximalRectangles_(surfels);
+}
+
+std::vector<Element> Compressor::buildSurfacesFromRectangles_(
+        std::vector<Relative>& coords,
+        const SignedAxis& signDir,
+        const std::vector<Element>& surfs,
+        const std::vector<PlaneSurface>& maximalRectangles) {
+    std::vector<Element> result;
+    Axis d = signDir.second;
+    Axis d1 = (d + 1) % 3;
+    Axis d2 = (d + 2) % 3;
+    CellDir plane = utils::GridTools::toCell(coords[surfs[0].vertices[0]])(d);
     CoordinateMap coordMap;
     for (std::size_t s = 0; s < surfs.size(); s++) {
         for (std::size_t i = 0; i < 4; i++) {

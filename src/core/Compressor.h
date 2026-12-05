@@ -30,6 +30,23 @@ private:
         const std::pair<Sign, Axis>& signDir,
         const std::vector<Element>& surfs);
 
+    // Connected components of surfaces sharing edges, by ascending smallest id
+    static std::vector<std::vector<ElementId>> connectedComponents_(
+        const std::vector<Element>& surfaces);
+
+    // Maximal rectangles covering connected coplanar surfaces
+    static std::vector<PlaneSurface> maximalRectanglesOf_(
+        const std::vector<Relative>& coords,
+        const std::pair<Sign, Axis>& signDir,
+        const std::vector<Element>& surfs);
+
+    // Surfaces of the rectangles, reusing the coordinates of the surfaces
+    static std::vector<Element> buildSurfacesFromRectangles_(
+        std::vector<Relative>& coords,
+        const std::pair<Sign, Axis>& signDir,
+        const std::vector<Element>& surfs,
+        const std::vector<PlaneSurface>& maximalRectangles);
+
     // Compress connected coplanar surfaces using contour detection
     static std::vector<Element> compressConnectedSurfaces_(
         std::vector<Relative>& coords,
