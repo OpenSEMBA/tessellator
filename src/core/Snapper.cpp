@@ -121,7 +121,29 @@ Snapper::Snapper(
     utils::meshTools::checkNoNullAreasExist(mesh_);
 }
 
-std::pair<Coordinates, std::map<Coordinate, std::set<LinV>>> Snapper::buildListOfValidSolverPoints() const
+std::vector<bool> Snapper::findVolumeOnlyCoordinates() const
+{
+    // A coordinate is relaxed only if every element using it belongs to a
+    // volume group. Coordinates shared with any surface keep surface rules.
+    std::vector<bool> usedByVolume(mesh_.coordinates.size(), false);
+    std::vector<bool> usedBySurface(mesh_.coordinates.size(), false);
+    for (GroupId groupId = 0; groupId < mesh_.groups.size(); ++groupId) {
+        const bool isVolume = opts_.volumeGroups.count(groupId) != 0;
+        for (const Element& element : mesh_.groups[groupId].elements) {
+            for (CoordinateId vertex : element.vertices) {
+                (isVolume ? usedByVolume : usedBySurface)[vertex] = true;
+            }
+        }
+    }
+    std::vector<bool> res(mesh_.coordinates.size(), false);
+    for (std::size_t i = 0; i < res.size(); ++i) {
+        res[i] = usedByVolume[i] && !usedBySurface[i];
+    }
+    return res;
+}
+
+std::pair<Coordinates, std::map<Coordinate, std::set<LinV>>> Snapper::buildListOfValidSolverPoints(
+    bool forVolume) const
 {
     // Vertices
     Coordinates v(8);
@@ -174,6 +196,30 @@ std::pair<Coordinates, std::map<Coordinate, std::set<LinV>>> Snapper::buildListO
             coordsToEdge[inner].insert(e);
 
         }
+
+        if (forVolume) {
+            // Volumes (issue #30) may snap inside the end segments excluded by
+            // forbiddenLength. The inner lattice is continued towards both
+            // corners with the same step. A point closer than half a step to
+            // a corner is dropped: the corner itself absorbs it, so no
+            // degenerate (near-null) edge segment is created.
+            const double step =
+                (1.0 - 2.0 * opts_.forbiddenLength) / double(opts_.edgePoints + 1);
+            constexpr double tolerance = 1e-9;
+            if (step > tolerance) {
+                for (std::size_t k = 1; ; ++k) {
+                    const double t = opts_.forbiddenLength - double(k) * step;
+                    if (t < 0.5 * step - tolerance) {
+                        break;
+                    }
+                    for (const double s : {t, 1.0 - t}) {
+                        const Coordinate p = vIni + (vEnd - vIni) * s;
+                        aux.insert(p);
+                        coordsToEdge[p].insert(e);
+                    }
+                }
+            }
+        }
     }
 
     return std::make_pair(Coordinates(aux.begin(), aux.end()), coordsToEdge);
@@ -198,26 +244,54 @@ void Snapper::snap()
     Coordinates solverPoints;
     std::map<Coordinate, std::set<LinV>> coordsToEdge;
     std::tie(solverPoints, coordsToEdge) = buildListOfValidSolverPoints();
+
+    // Volume-only coordinates use a relaxed list of solver points (issue #30).
+    const std::vector<bool> isVolumeCoordinate = findVolumeOnlyCoordinates();
+    Coordinates volumeSolverPoints;
+    std::map<Coordinate, std::set<LinV>> volumeCoordsToEdge;
+    if (!opts_.volumeGroups.empty()) {
+        std::tie(volumeSolverPoints, volumeCoordsToEdge) =
+            buildListOfValidSolverPoints(true);
+    }
+    const auto solverPointsFor = [&](std::size_t i) -> const Coordinates& {
+        return isVolumeCoordinate[i] ? volumeSolverPoints : solverPoints;
+    };
+    const auto coordsToEdgeFor =
+        [&](std::size_t i) -> std::map<Coordinate, std::set<LinV>>& {
+        return isVolumeCoordinate[i] ? volumeCoordsToEdge : coordsToEdge;
+    };
+
     // Snaps using closest point
     utils::GridTools gT(mesh_.grid);
     std::vector<Relative> r = mesh_.coordinates;
 
+    // Snapped coordinates per cell edge. Surface coordinates may only reuse
+    // snapped coordinates that are valid surface solver points, so the ones
+    // that volume coordinates placed inside forbidden segments are kept in
+    // a separate map.
     std::map<LinV, Coordinates> edgeToSnappedCoords;
+    std::map<LinV, Coordinates> edgeToVolumeOnlySnappedCoords;
 
     for (std::size_t i = 0; i < r.size(); i++) {
         Relative rel = r[i];
         if (gT.isRelativeInCellEdge(rel)) {
             Coordinate closest, solverPoint;
             std::tie(closest, solverPoint) = findClosestSolverPoint(
-                rel, solverPoints, gT);
+                rel, solverPointsFor(i), gT);
 
             CoordinateId id = i;
             r[id] = closest;
 
+            const bool isSurfaceSolverPoint =
+                coordsToEdge.count(solverPoint) != 0;
             VecD cell = gT.toCell(rel).as<double>();
-            for (const auto& edge : coordsToEdge[solverPoint]) {
+            for (const auto& edge : coordsToEdgeFor(i)[solverPoint]) {
                 const LinV l = sortedEdge(edge[0] + cell, edge[1] + cell);
-                edgeToSnappedCoords[l].push_back(closest);
+                if (isSurfaceSolverPoint) {
+                    edgeToSnappedCoords[l].push_back(closest);
+                } else {
+                    edgeToVolumeOnlySnappedCoords[l].push_back(closest);
+                }
             }
         }
     }
@@ -240,19 +314,25 @@ void Snapper::snap()
                 preferredCoordinates = &faceCoordinates;
             }
             std::tie(closest, solverPoint) = findClosestSolverPoint(
-                rel, solverPoints, gT, preferredCoordinates);
+                rel, solverPointsFor(i), gT, preferredCoordinates);
 
             VecD cell = gT.toCell(r[i]).as<double>();
             double minDist = std::numeric_limits<double>::max();
-            for (const auto& edge : coordsToEdge[solverPoint]) {
+            const auto considerSnappedCoords = [&](const Coordinates& snapped) {
+                for (const auto& c : snapped) {
+                    double dist = (gT.getPos(rel) - gT.getPos(c)).norm();
+                    if (dist < minDist) {
+                        minDist = dist;
+                        closest = c;
+                    }
+                }
+            };
+            for (const auto& edge : coordsToEdgeFor(i)[solverPoint]) {
                 if (edgeIsCandidate(edge, rel, gT)) {
                     const LinV l = sortedEdge(edge[0] + cell, edge[1] + cell);
-                    for (const auto& c : edgeToSnappedCoords[l]) {
-                        double dist = (gT.getPos(rel) - gT.getPos(c)).norm();
-                        if (dist < minDist) {
-                            minDist = dist;
-                            closest = c;
-                        }
+                    considerSnappedCoords(edgeToSnappedCoords[l]);
+                    if (isVolumeCoordinate[i]) {
+                        considerSnappedCoords(edgeToVolumeOnlySnappedCoords[l]);
                     }
                 }
             }
