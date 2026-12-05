@@ -470,10 +470,10 @@ TEST_F(LauncherTest, conformalMesherDefaults)
 
     EXPECT_TRUE(conformal.getOptions().compress);
     EXPECT_TRUE(conformal.getOptions().mergeAxisAlignedTriangles);
-    EXPECT_FALSE(conformal.getOptions().avoidPartiallyFilledFaces);
+    EXPECT_FALSE(conformal.getOptions().fillCellFaces);
 }
 
-TEST_F(LauncherTest, parsesConformalAvoidPartiallyFilledFacesOption)
+TEST_F(LauncherTest, parsesConformalFillCellFacesOption)
 {
     meshlib::Mesh meshMock;
     meshMock.grid = {
@@ -486,17 +486,17 @@ TEST_F(LauncherTest, parsesConformalAvoidPartiallyFilledFacesOption)
     const nlohmann::json enabled = {
         {"mesher", {
             {"type", "conformal"},
-            {"options", {{"avoidPartiallyFilledFaces", true}}}
+            {"options", {{"fillCellFaces", true}}}
         }}
     };
     auto mesher = buildMesher(meshMock, enabled, object);
     EXPECT_TRUE(dynamic_cast<meshlib::meshers::ConformalMesher&>(*mesher)
-        .getOptions().avoidPartiallyFilledFaces);
+        .getOptions().fillCellFaces);
 
     const nlohmann::json invalid = {
         {"mesher", {
             {"type", "conformal"},
-            {"options", {{"avoidPartiallyFilledFaces", "yes"}}}
+            {"options", {{"fillCellFaces", "yes"}}}
         }}
     };
     EXPECT_THROW(buildMesher(meshMock, invalid, object), std::runtime_error);

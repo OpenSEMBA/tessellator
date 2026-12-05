@@ -243,12 +243,12 @@ meshlib::meshers::ConformalMesherOptions readConformalMesherOptions(const nlohma
         res.compress = options.value("compress", res.compress);
         res.mergeAxisAlignedTriangles = options.value(
             "mergeAxisAlignedTriangles", res.mergeAxisAlignedTriangles);
-        if (options.contains("avoidPartiallyFilledFaces")) {
-            const auto& avoid = options["avoidPartiallyFilledFaces"];
-            if (!avoid.is_boolean()) {
-                throw std::runtime_error("avoidPartiallyFilledFaces must be a boolean");
+        if (options.contains("fillCellFaces")) {
+            const auto& fill = options["fillCellFaces"];
+            if (!fill.is_boolean()) {
+                throw std::runtime_error("fillCellFaces must be a boolean");
             }
-            res.avoidPartiallyFilledFaces = avoid.get<bool>();
+            res.fillCellFaces = fill.get<bool>();
         }
     }
     return res;
