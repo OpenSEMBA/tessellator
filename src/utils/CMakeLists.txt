@@ -14,3 +14,7 @@ add_library(tessellator-utils
 find_package(Boost REQUIRED graph)
 include_directories(${Boost_INCLUDE_DIRS})
 target_link_libraries(tessellator-utils Boost::graph)
+
+if(TESSELLATOR_ENABLE_OPENMP AND OpenMP_CXX_FOUND)
+    target_link_libraries(tessellator-utils OpenMP::OpenMP_CXX)
+endif()

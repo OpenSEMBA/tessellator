@@ -5,10 +5,9 @@
 #include "utils/MeshTools.h"
 #include "utils/ConvexHull.h"
 #include "core/Collapser.h"
+#include "utils/Parallel.h"
 
-#ifdef TESSELLATOR_EXECUTION_POLICIES
-#include <execution>
-#endif
+#include <cstdint>
 
 namespace meshlib {
 namespace core {
@@ -59,40 +58,67 @@ Slicer::Slicer(const Mesh& input, const std::vector<Element::Type>& dimensionPol
     Coordinates& sCoords = mesh_.coordinates;
 
     for (std::size_t g = 0; g < collapsed.groups.size(); g++) {
-        std::for_each(
-#ifdef TESSELLATOR_EXECUTION_POLICIES
-            std::execution::seq,
-#endif
-            collapsed.groups[g].elements.begin(), collapsed.groups[g].elements.end(),
-            [&](auto const& e) {
+        const Elements& inputElements = collapsed.groups[g].elements;
+
+        // Elements are sliced independently. Each chunk of consecutive
+        // elements writes its own coordinates and elements, and the chunks
+        // are appended in order, which gives the same result as one loop.
+        struct Chunk {
+            Coordinates coordinates;
+            Elements elements;
+            // Nodes keep the vertex id of the input element.
+            std::vector<char> keepsVertexIds;
+        };
+        const auto bounds = utils::parallel::chunkBounds(inputElements.size());
+        std::vector<Chunk> chunks(bounds.size() - 1);
+
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (std::int64_t c = 0; c < static_cast<std::int64_t>(chunks.size()); ++c) {
+            Chunk& chunk = chunks[c];
+            for (std::size_t i = bounds[c]; i < bounds[c + 1]; ++i) {
+                const Element& e = inputElements[i];
                 Elements elements;
+                bool keepsVertexIds = false;
                 if (e.type == Element::Type::Surface) {
                     TriV triV{ Geometry::asTriV(e, collapsed.coordinates) };
 
-                    elements = { sliceTriangle(sCoords, triV) };
-                    orient(sCoords, elements, triV);
+                    elements = { sliceTriangle(chunk.coordinates, triV) };
+                    orient(chunk.coordinates, elements, triV);
                 }
                 else if (e.isLine()) {
                     LinV lineV{ Geometry::asLinV(e, collapsed.coordinates) };
 
-                    elements = { sliceLine(sCoords, lineV) };
+                    elements = { sliceLine(chunk.coordinates, lineV) };
                 }
                 else if (e.isNode()) {
                     auto& coordinate = collapsed.coordinates[e.vertices[0]];
-                    sCoords.push_back(getRelative(coordinate));
+                    chunk.coordinates.push_back(getRelative(coordinate));
                     elements = { e };
+                    keepsVertexIds = true;
                 }
                 else {
-                    return;
+                    continue;
                 }
-                {
-                    std::lock_guard<std::mutex> lock{ writingElements_ };
-                    for (const auto& e: elements) {
-                        mesh_.groups[g].elements.push_back(e);
-                    }
+                for (auto& element : elements) {
+                    chunk.elements.push_back(std::move(element));
+                    chunk.keepsVertexIds.push_back(keepsVertexIds);
                 }
             }
-        );
+        }
+
+        for (Chunk& chunk : chunks) {
+            const CoordinateId offset = sCoords.size();
+            sCoords.insert(sCoords.end(), chunk.coordinates.begin(), chunk.coordinates.end());
+            for (std::size_t i = 0; i < chunk.elements.size(); ++i) {
+                Element& element = chunk.elements[i];
+                if (chunk.keepsVertexIds[i] == 0) {
+                    for (CoordinateId& vertex : element.vertices) {
+                        vertex += offset;
+                    }
+                }
+                mesh_.groups[g].elements.push_back(std::move(element));
+            }
+        }
     }
 
     RedundancyCleaner::removeElementsWithCondition(mesh_, [](auto e) {return !(e.isTriangle() || e.isLine() || e.isNode()); });

@@ -578,6 +578,29 @@ TEST_F(StaircaseMesherTest, meshesSelectedNonzeroVolumeGroupWithHexahedra)
 
 #if APP_LOADED
 
+TEST_F(StaircaseMesherTest, meshIsTheSameForAnyNumberOfThreads)
+{
+    auto mesh = vtkIO::readInputMesh("testData/cases/sphere/sphere.stl");
+    for (auto axis : {X, Y, Z}) {
+        mesh.grid[axis] = utils::GridTools::linspace(-100.0, 100.0, 101);
+    }
+    StaircaseMesherOptions surface;
+    StaircaseMesherOptions volume;
+    volume.volumeGroups.insert(0);
+
+    for (const auto& options : {surface, volume}) {
+        const Mesh reference = withNumberOfThreads(1, [&] {
+            return StaircaseMesher{mesh, options}.mesh();
+        });
+        for (const int threads : {2, 7, 48}) {
+            SCOPED_TRACE("threads = " + std::to_string(threads));
+            EXPECT_EQ(reference, withNumberOfThreads(threads, [&] {
+                return StaircaseMesher{mesh, options}.mesh();
+            }));
+        }
+    }
+}
+
 TEST_F(StaircaseMesherTest, fillsSphereAsSingleClosedUnitHexahedralVolume)
 {
     auto mesh = vtkIO::readInputMesh("testData/cases/sphere/sphere.stl");
