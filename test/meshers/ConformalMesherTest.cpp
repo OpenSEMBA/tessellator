@@ -301,6 +301,45 @@ TEST_F(ConformalMesherTest, marksCellsWithInconsistentlyOrientedSurfaces)
         std::set<Cell>({Cell({0, 0, 0})}));
 }
 
+TEST_F(ConformalMesherTest, doesNotMarkCellsWithBackToBackStructuredQuads)
+{
+    // A thin wall staircases into two coincident quads facing opposite ways.
+    // That is valid staircased output and restructuring cannot change it.
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(1.0);
+    mesh.coordinates = {
+        Relative({0.0, 0.0, 1.0}),
+        Relative({1.0, 0.0, 1.0}),
+        Relative({1.0, 1.0, 1.0}),
+        Relative({0.0, 1.0, 1.0}),
+    };
+    mesh.groups = {Group("surface", {
+        Element({0, 1, 2, 3}),
+        Element({0, 3, 2, 1}),
+    })};
+
+    EXPECT_TRUE(ConformalMesher::cellsWithInvalidSurfaceOrientations(mesh).empty());
+}
+
+TEST_F(ConformalMesherTest, marksCellsWithBackToBackTriangles)
+{
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(1.0);
+    mesh.coordinates = {
+        Relative({0.0, 0.0, 0.5}),
+        Relative({1.0, 0.0, 0.5}),
+        Relative({1.0, 1.0, 0.5}),
+    };
+    mesh.groups = {Group("surface", {
+        Element({0, 1, 2}),
+        Element({0, 2, 1}),
+    })};
+
+    EXPECT_EQ(
+        ConformalMesher::cellsWithInvalidSurfaceOrientations(mesh),
+        std::set<Cell>({Cell({0, 0, 0})}));
+}
+
 TEST_F(ConformalMesherTest, mergesCellSizedAxisAlignedTrianglesByDefault)
 {
     Mesh input;
@@ -916,6 +955,31 @@ TEST_F(ConformalMesherTest, plateWithHole)
         EXPECT_FALSE(occupied.empty());
         EXPECT_TRUE(isHalfTurnSymmetric(occupied, mesh.grid));
     }
+}
+
+TEST_F(ConformalMesherTest, alhambraWithEdgePointsHasNoNonConformalCells)
+{
+    // Regression test for issue #94: cells breaking the conformal rules were
+    // left in the output after selective structuring.
+    const std::string inputFilename = "testData/cases/alhambra/alhambra.stl";
+    Mesh inputMesh = vtkIO::readInputMesh(inputFilename);
+    inputMesh.grid[X] = utils::GridTools::linspace(-60.0, 60.0, 61);
+    inputMesh.grid[Y] = utils::GridTools::linspace(-60.0, 60.0, 61);
+    inputMesh.grid[Z] = utils::GridTools::linspace(-9.36367, 18.72734, 16);
+
+    ConformalMesherOptions options;
+    options.snapperOptions.edgePoints = 10;
+    options.snapperOptions.forbiddenLength = 0.05;
+    options.compress = false;
+
+    Mesh mesh = ConformalMesher(inputMesh, options).mesh();
+    ASSERT_NE(0, mesh.countElems());
+
+    mesh.coordinates = utils::GridTools{mesh.grid}.absoluteToRelative(mesh.coordinates);
+    EXPECT_EQ(0, ConformalMesher::cellsWithMoreThanAVertexInsideEdge(mesh).size());
+    EXPECT_EQ(0, ConformalMesher::cellsWithMoreThanAPathPerFace(mesh).size());
+    EXPECT_EQ(0, ConformalMesher::cellsContainingNodeOrLineElements(mesh).size());
+    EXPECT_EQ(0, ConformalMesher::cellsWithInvalidSurfaceOrientations(mesh).size());
 }
 
 #endif
