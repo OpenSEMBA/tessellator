@@ -16,7 +16,9 @@
 #include "utils/RedundancyCleaner.h"
 
 #include <cmath>
+#include <limits>
 #include <numeric>
+#include <optional>
 #include <sstream>
 
 namespace meshlib::meshers {
@@ -26,6 +28,102 @@ using namespace core;
 using namespace meshTools;
 
 namespace {
+
+// A quad with every vertex on a grid vertex, as produced by staircasing.
+bool isStructuredQuad(const Element& element, const Coordinates& coordinates)
+{
+    if (!element.isQuad()) {
+        return false;
+    }
+    return std::all_of(
+        element.vertices.begin(), element.vertices.end(),
+        [&](CoordinateId vertex) {
+            const Relative& relative = coordinates[vertex];
+            for (Axis axis : {X, Y, Z}) {
+                if (!GridTools::approxDir(relative[axis], std::round(relative[axis]))) {
+                    return false;
+                }
+            }
+            return true;
+        });
+}
+
+// A node on a grid vertex, or a line along one grid edge.
+bool isStructuredNodeOrLine(const Element& element, const Coordinates& coordinates)
+{
+    if (!element.isNode() && !element.isLine()) {
+        return false;
+    }
+    std::vector<Cell> points;
+    for (CoordinateId vertex : element.vertices) {
+        const Relative& relative = coordinates[vertex];
+        Cell point;
+        for (Axis axis : {X, Y, Z}) {
+            const double rounded = std::round(relative[axis]);
+            if (!GridTools::approxDir(relative[axis], rounded)) {
+                return false;
+            }
+            point[axis] = static_cast<CellDir>(rounded);
+        }
+        points.push_back(point);
+    }
+    if (element.isNode()) {
+        return true;
+    }
+    CellDir length = 0;
+    for (Axis axis : {X, Y, Z}) {
+        length += std::abs(points[1][axis] - points[0][axis]);
+    }
+    return length == 1;
+}
+
+// A grid face: the axis of its normal and its lower corner.
+using GridFace = std::pair<Axis, Cell>;
+
+// The grid face whose corners are exactly the surface vertices, if any.
+std::optional<GridFace> gridFaceOfSurface(const Element& element, const Coordinates& coordinates)
+{
+    if (!element.isTriangle() && !element.isQuad()) {
+        return std::nullopt;
+    }
+    std::vector<Cell> corners;
+    for (CoordinateId vertex : element.vertices) {
+        const Relative& relative = coordinates[vertex];
+        Cell corner;
+        for (Axis axis : {X, Y, Z}) {
+            const double rounded = std::round(relative[axis]);
+            if (!GridTools::approxDir(relative[axis], rounded)) {
+                return std::nullopt;
+            }
+            corner[axis] = static_cast<CellDir>(rounded);
+        }
+        corners.push_back(corner);
+    }
+    Cell lower = corners.front();
+    Cell upper = corners.front();
+    for (const Cell& corner : corners) {
+        for (Axis axis : {X, Y, Z}) {
+            lower[axis] = std::min(lower[axis], corner[axis]);
+            upper[axis] = std::max(upper[axis], corner[axis]);
+        }
+    }
+    std::optional<Axis> normalAxis;
+    for (Axis axis : {X, Y, Z}) {
+        const CellDir extent = upper[axis] - lower[axis];
+        if (extent == 0) {
+            if (normalAxis) {
+                return std::nullopt;
+            }
+            normalAxis = axis;
+        } else if (extent != 1) {
+            return std::nullopt;
+        }
+    }
+    if (!normalAxis) {
+        return std::nullopt;
+    }
+    return GridFace{*normalAxis, lower};
+}
 
 std::vector<ElementsView> buildConnectedComponents(const Elements& elements)
 {
@@ -776,6 +874,32 @@ std::set<Cell> ConformalMesher::cellsSharedByGroups(
     return sharedCells;
 }
 
+// Adds the cells around the given ones that contain elements.
+std::set<Cell> addOccupiedNeighborCells(const Mesh& mesh, const std::set<Cell>& cells)
+{
+    std::set<Cell> occupied;
+    const GridTools gridTools(mesh.grid);
+    for (const Group& group : mesh.groups) {
+        for (const auto& entry : gridTools.buildCellElemMap(group.elements, mesh.coordinates)) {
+            occupied.insert(entry.first);
+        }
+    }
+    std::set<Cell> result = cells;
+    for (const Cell& cell : cells) {
+        for (CellDir dx = -1; dx <= 1; ++dx) {
+            for (CellDir dy = -1; dy <= 1; ++dy) {
+                for (CellDir dz = -1; dz <= 1; ++dz) {
+                    const Cell neighbor({cell[X] + dx, cell[Y] + dy, cell[Z] + dz});
+                    if (occupied.count(neighbor) != 0) {
+                        result.insert(neighbor);
+                    }
+                }
+            }
+        }
+    }
+    return result;
+}
+
 std::set<Cell> mergeCellSets(const std::set<Cell>& a, const std::set<Cell>& b)
 {
     std::set<Cell> res;
@@ -812,6 +936,13 @@ std::set<Cell> ConformalMesher::cellsWithInvalidSurfaceOrientations(
     for (const GroupElementId& location :
          utils::meshTools::getElementsWithInvalidSurfaceAdjacency(mesh)) {
         const Element& element = mesh.groups[location.first].elements[location.second];
+        // Thin features staircase into coincident, back-to-back or
+        // edge-sharing quads. That is valid staircased output, and
+        // restructuring an already structured cell cannot change it, so only
+        // surfaces that are not structured mark a cell.
+        if (isStructuredQuad(element, mesh.coordinates)) {
+            continue;
+        }
         Coordinate centroid;
         for (CoordinateId vertex : element.vertices) {
             centroid += mesh.coordinates[vertex]
@@ -831,16 +962,117 @@ std::set<Cell> ConformalMesher::cellsContainingNodeOrLineElements(const Mesh& me
         const auto cellElements = gridTools.buildCellElemMap(
             group.elements, mesh.coordinates);
         for (const auto& entry : cellElements) {
-            const bool containsLowerDimensionalElement = std::any_of(
-                entry.second.begin(), entry.second.end(), [](const Element* element) {
-                    return element->isNode() || element->isLine();
-                });
-            if (containsLowerDimensionalElement) {
+            // A staircased wire, on grid edges and vertices, is valid output
+            // and restructuring cannot change it. It only breaks the rule
+            // next to a surface that is not structured.
+            bool hasLowerDimensionalElement = false;
+            bool hasUnstructuredLowerDimensionalElement = false;
+            bool hasUnstructuredSurface = false;
+            for (const Element* element : entry.second) {
+                if (element->isNode() || element->isLine()) {
+                    hasLowerDimensionalElement = true;
+                    if (!isStructuredNodeOrLine(*element, mesh.coordinates)) {
+                        hasUnstructuredLowerDimensionalElement = true;
+                    }
+                } else if ((element->isTriangle() || element->isQuad())
+                           && !isStructuredQuad(*element, mesh.coordinates)) {
+                    hasUnstructuredSurface = true;
+                }
+            }
+            if (hasUnstructuredLowerDimensionalElement
+                || (hasLowerDimensionalElement && hasUnstructuredSurface)) {
                 result.insert(entry.first);
             }
         }
     }
     return result;
+}
+
+// Selective structuring snaps neighboring triangles onto grid vertices and
+// fills gaps with triangles between grid vertices. Some of them end up
+// covering a grid face that a structured quad already covers, or cover a face
+// twice with both diagonals. Each of those breaks the conformal rules, and
+// restructuring their cells creates them again in the next cells. So the
+// triangles on a face with a structured quad are removed, and, if allowed,
+// triangles covering a whole face without one are replaced by a quad.
+void ConformalMesher::consolidateGridFaceTriangles(
+    Mesh& mesh, const std::set<GroupId>& volumeGroups, bool mergeIntoQuads)
+{
+    for (GroupId groupId = 0; groupId < mesh.groups.size(); ++groupId) {
+        // Volume groups keep the triangulation normalizeVolumeGroups gives them.
+        if (volumeGroups.count(groupId) != 0) {
+            continue;
+        }
+        Group& group = mesh.groups[groupId];
+        std::map<GridFace, std::vector<ElementId>> triangles;
+        std::set<GridFace> facesWithQuads;
+        for (ElementId e = 0; e < group.elements.size(); ++e) {
+            const auto face = gridFaceOfSurface(group.elements[e], mesh.coordinates);
+            if (!face) {
+                continue;
+            }
+            if (group.elements[e].isQuad()) {
+                facesWithQuads.insert(*face);
+            } else {
+                triangles[*face].push_back(e);
+            }
+        }
+
+        std::vector<char> remove(group.elements.size(), 0);
+        Elements quads;
+        for (const auto& [face, faceTriangles] : triangles) {
+            if (facesWithQuads.count(face) != 0) {
+                for (ElementId e : faceTriangles) {
+                    remove[e] = 1;
+                }
+                continue;
+            }
+            std::set<CoordinateId> corners;
+            for (ElementId e : faceTriangles) {
+                const auto& vertices = group.elements[e].vertices;
+                corners.insert(vertices.begin(), vertices.end());
+            }
+            if (!mergeIntoQuads || faceTriangles.size() < 2 || corners.size() != 4) {
+                continue;
+            }
+
+            // Orders the corners around the face, oriented as the first triangle.
+            const Element& first = group.elements[faceTriangles.front()];
+            const Coordinate firstNormal =
+                (mesh.coordinates[first.vertices[1]] - mesh.coordinates[first.vertices[0]])
+                ^ (mesh.coordinates[first.vertices[2]] - mesh.coordinates[first.vertices[0]]);
+            const Axis a = (face.first + 1) % 3;
+            const Axis b = (face.first + 2) % 3;
+            std::map<std::pair<CellDir, CellDir>, CoordinateId> cornerAt;
+            for (CoordinateId corner : corners) {
+                const Relative& relative = mesh.coordinates[corner];
+                cornerAt[{static_cast<CellDir>(std::round(relative[a])) - face.second[a],
+                          static_cast<CellDir>(std::round(relative[b])) - face.second[b]}] = corner;
+            }
+            if (cornerAt.size() != 4) {
+                continue;
+            }
+            Element quad({cornerAt[{0, 0}], cornerAt[{1, 0}], cornerAt[{1, 1}], cornerAt[{0, 1}]},
+                         Element::Type::Surface);
+            if (firstNormal[face.first] < 0.0) {
+                std::swap(quad.vertices[1], quad.vertices[3]);
+            }
+            for (ElementId e : faceTriangles) {
+                remove[e] = 1;
+            }
+            quads.push_back(std::move(quad));
+        }
+
+        Elements kept;
+        kept.reserve(group.elements.size() + quads.size());
+        for (ElementId e = 0; e < group.elements.size(); ++e) {
+            if (remove[e] == 0) {
+                kept.push_back(std::move(group.elements[e]));
+            }
+        }
+        kept.insert(kept.end(), quads.begin(), quads.end());
+        group.elements = std::move(kept);
+    }
 }
 
 Mesh ConformalMesher::mesh() const 
@@ -910,27 +1142,62 @@ Mesh ConformalMesher::mesh() const
     restoreThreeDimensionalVolumeComponents(
         res, conformalMeshBeforeStructuring, opts_.volumeGroups);
     normalizeVolumeGroups(res, opts_.volumeGroups);
+    consolidateGridFaceTriangles(
+        res, opts_.volumeGroups, opts_.mergeAxisAlignedTriangles);
     logNumberOfTriangles(countMeshElementsIf(res, isTriangle));
 
     // Find cells which break conformal FDTD rules after selective structuring.
     nonConformalCells = findNonConformalCells(res);
     log("Non-conformal cells found after Selective Structuring: " + std::to_string(nonConformalCells.size()), 1);
 
-    const auto invalidOrientationCells =
-        cellsWithInvalidSurfaceOrientations(res);
-    if (!invalidOrientationCells.empty()) {
-        log("Restaircasing cells with invalid surface orientation: "
-            + std::to_string(invalidOrientationCells.size()), 1);
+    // Structuring a cell can break the rules in its neighbors, so structure
+    // again until no cell breaks them. Along a surface close to a grid plane
+    // this moves one cell per pass, but every pass structures new cells, so
+    // it ends. Only when a pass leaves exactly the same cells are their
+    // neighbors structured too, at most maxNeighborLayers around them.
+    constexpr std::size_t maxRestructuringPasses = 100;
+    constexpr std::size_t maxNeighborLayers = 2;
+    std::size_t neighborLayers = 0;
+    std::set<Cell> previousCells;
+    for (std::size_t pass = 1;
+         !nonConformalCells.empty() && pass <= maxRestructuringPasses; ++pass) {
+        if (nonConformalCells == previousCells) {
+            neighborLayers = std::min(neighborLayers + 1, maxNeighborLayers);
+        } else {
+            neighborLayers = 0;
+        }
+        previousCells = nonConformalCells;
+        std::set<Cell> cellsToStructure = nonConformalCells;
+        for (std::size_t layer = 0; layer < neighborLayers; ++layer) {
+            cellsToStructure = addOccupiedNeighborCells(res, cellsToStructure);
+        }
+        log("Restructuring non-conformal cells, pass " + std::to_string(pass)
+            + ": " + std::to_string(nonConformalCells.size())
+            + " non-conformal, " + std::to_string(cellsToStructure.size())
+            + " structured", 1);
         res = Staircaser{res}.getSelectiveMesh(
-            invalidOrientationCells, Staircaser::GapsFillingType::Insert);
+            cellsToStructure, Staircaser::GapsFillingType::Insert);
         RedundancyCleaner::removeOverlappedDimensionOneAndLowerElementsAndEquivalentSurfaces(
             res);
         RedundancyCleaner::removeGeometricallyOverlappedDimensionOneAndLowerElements(res);
         restoreThreeDimensionalVolumeComponents(
             res, conformalMeshBeforeStructuring, opts_.volumeGroups);
         normalizeVolumeGroups(res, opts_.volumeGroups);
+        consolidateGridFaceTriangles(
+        res, opts_.volumeGroups, opts_.mergeAxisAlignedTriangles);
+        if (opts_.mergeAxisAlignedTriangles) {
+            mergeAxisAlignedCellSizedTrianglePairs(res);
+            RedundancyCleaner::fuseCoords(res);
+            RedundancyCleaner::removeOverlappedDimensionOneAndLowerElementsAndEquivalentSurfaces(res);
+            RedundancyCleaner::removeGeometricallyOverlappedDimensionOneAndLowerElements(res);
+            RedundancyCleaner::cleanCoords(res);
+        }
+        nonConformalCells = findNonConformalCells(res);
     }
-
+    if (!nonConformalCells.empty()) {
+        log("WARNING: non-conformal cells remain after restructuring: "
+            + std::to_string(nonConformalCells.size()), 1);
+    }
 
     if (opts_.mergeAxisAlignedTriangles) {
         log("Merging axis-aligned cell-sized triangle pairs.", 1);
