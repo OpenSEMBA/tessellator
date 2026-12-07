@@ -1,5 +1,7 @@
 #include "Staircaser.h"
 
+#include <unordered_map>
+
 #include "utils/RedundancyCleaner.h"
 
 #include <algorithm>
@@ -287,7 +289,91 @@ Mesh Staircaser::getSelectiveMesh(const std::set<Cell>& cellsToStructure, GapsFi
     return mesh_;
 }
 
+namespace {
+
+CoordinateIds rotatedToSmallest(CoordinateIds vertices)
+{
+    std::rotate(vertices.begin(), std::min_element(vertices.begin(), vertices.end()), vertices.end());
+    return vertices;
+}
+
+// The surfaces of a group indexed by vertex, kept up to date as triangles are
+// added, so that gap filling does not scan the whole mesh for every edge.
+class SurfaceAdjacency {
+public:
+    explicit SurfaceAdjacency(const Elements& elements)
+    {
+        for (ElementId e = 0; e < elements.size(); ++e) {
+            add(elements, e);
+        }
+    }
+
+    void add(const Elements& elements, ElementId e)
+    {
+        for (CoordinateId vertex : elements[e].vertices) {
+            auto& ids = elementsByVertex_[vertex];
+            if (ids.empty() || ids.back() != e) {
+                ids.push_back(e);
+            }
+        }
+        uniqueSurfaces_.insert(rotatedToSmallest(elements[e].vertices));
+    }
+
+    bool contains(const CoordinateIds& vertices) const
+    {
+        return uniqueSurfaces_.count(rotatedToSmallest(vertices)) != 0;
+    }
+
+    // The vertices next to the given one in the elements around it.
+    IdSet neighbors(const Elements& elements, CoordinateId vertex) const
+    {
+        IdSet result;
+        const auto found = elementsByVertex_.find(vertex);
+        if (found == elementsByVertex_.end()) {
+            return result;
+        }
+        for (ElementId e : found->second) {
+            const auto& vertices = elements[e].vertices;
+            const auto it = std::find(vertices.begin(), vertices.end(), vertex);
+            const auto pos = std::distance(vertices.begin(), it);
+            const auto n = vertices.size();
+            result.insert(vertices[(pos + n - 1) % n]);
+            result.insert(vertices[(pos + 1) % n]);
+        }
+        return result;
+    }
+
+    // The triangles with both vertices, in element order.
+    std::vector<ElementId> trianglesWithEdge(
+        const Elements& elements, CoordinateId first, CoordinateId second) const
+    {
+        std::vector<ElementId> result;
+        const auto found = elementsByVertex_.find(first);
+        if (found == elementsByVertex_.end()) {
+            return result;
+        }
+        for (ElementId e : found->second) {
+            const auto& vertices = elements[e].vertices;
+            if (vertices.size() == 3
+                && std::find(vertices.begin(), vertices.end(), second) != vertices.end()) {
+                result.push_back(e);
+            }
+        }
+        return result;
+    }
+
+private:
+    std::unordered_map<CoordinateId, std::vector<ElementId>> elementsByVertex_;
+    std::set<CoordinateIds> uniqueSurfaces_;
+};
+
+}
+
 void Staircaser::fillGaps(const RelativePairSet boundaryCoordinatePairs) {
+    if (fillerType_ == GapsFillingType::Insert) {
+        fillGapsByInserting(boundaryCoordinatePairs);
+        return;
+    }
     std::set<std::vector<ElementId>> uniqueElementsByVertices;
     for (const auto& element : mesh_.groups[0].elements) {
         uniqueElementsByVertices.insert(element.vertices);
@@ -417,6 +503,53 @@ void Staircaser::fillGaps(const RelativePairSet boundaryCoordinatePairs) {
             }
         } else {
             break;
+        }
+    }
+
+    RedundancyCleaner::removeDegenerateElements(mesh_);
+}
+
+void Staircaser::fillGapsByInserting(const RelativePairSet& boundaryCoordinatePairs) {
+    Elements& elements = mesh_.groups[0].elements;
+    SurfaceAdjacency adjacency(elements);
+    CoordinateMap coordinateMap = buildCoordinateMap(mesh_.coordinates);
+
+    // Edges without a triangle keep the orientation of the previous edge.
+    bool correctOrientation = true;
+    for (const auto& [coord1, coord2] : boundaryCoordinatePairs) {
+        const CoordinateId v1 = coordinateMap.at(coord1);
+        const CoordinateId v2 = coordinateMap.at(coord2);
+
+        const IdSet neighbors1 = adjacency.neighbors(elements, v1);
+        const IdSet neighbors2 = adjacency.neighbors(elements, v2);
+        IdSet commonNeighbors;
+        std::set_intersection(
+            neighbors1.begin(), neighbors1.end(), neighbors2.begin(), neighbors2.end(),
+            std::inserter(commonNeighbors, commonNeighbors.end()));
+
+        for (ElementId e : adjacency.trianglesWithEdge(elements, v1, v2)) {
+            const auto& verts = elements[e].vertices;
+            const auto idx1 = std::distance(verts.begin(), std::find(verts.begin(), verts.end(), v1));
+            const auto idx2 = std::distance(verts.begin(), std::find(verts.begin(), verts.end(), v2));
+            if (idx2 == (idx1 + 1) % 3) {
+                correctOrientation = true;
+            } else if (idx2 == (idx1 + 2) % 3) {
+                correctOrientation = false;
+            }
+        }
+
+        for (const CoordinateId neighborVertex : commonNeighbors) {
+            CoordinateIds vertices = { v1, v2, neighborVertex };
+            if (!correctOrientation) {
+                std::swap(vertices[1], vertices[2]);
+            }
+            if (adjacency.contains(vertices)) {
+                continue;
+            }
+            vertices = rotatedToSmallest(vertices);
+            std::swap(vertices[1], vertices[2]);
+            elements.push_back(Element(vertices, Element::Type::Surface));
+            adjacency.add(elements, elements.size() - 1);
         }
     }
 

@@ -179,6 +179,7 @@ For **conformal** mesher:
   clear next to both endpoints when placing or snapping to edge points. It must be between `0.0` and `0.5`, inclusive.
 - `compress`: (boolean, default: true) Applies final surface and line compression after conformal validation and any selective staircasing
 - `mergeAxisAlignedTriangles`: (boolean, default: true) Merges two triangles that form a cell-sized quad parallel to a grid plane
+- `fillCellFaces`: (boolean, default: false) Staircases the cells next to cell faces that are only partially covered by surfaces lying in the face, so that every cell face is either fully covered or empty. Conformal SGBC solvers cannot handle partially filled cell faces; conformal PEC solvers can, so the option is off by default
 
 ### Cross-object behavior (conformal meshes)
 

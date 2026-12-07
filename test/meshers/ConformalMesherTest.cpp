@@ -281,6 +281,120 @@ TEST_F(ConformalMesherTest, marksCellsContainingLinesOrNodesAsNonConformal)
         std::set<Cell>({Cell({0, 0, 0})}));
 }
 
+TEST_F(ConformalMesherTest, doesNotMarkCellsWithStructuredWires)
+{
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(1.0);
+    mesh.coordinates = {
+        Relative({0.0, 0.0, 0.0}),
+        Relative({1.0, 0.0, 0.0}),
+        Relative({1.0, 1.0, 0.0}),
+        Relative({0.0, 1.0, 0.0}),
+    };
+    // A staircased wire next to a structured quad.
+    mesh.groups = {Group("wire", {
+        Element({0, 1}, Element::Type::Line),
+        Element({1, 2}, Element::Type::Line),
+        Element({2}, Element::Type::Node),
+        Element({0, 1, 2, 3}),
+    })};
+
+    EXPECT_TRUE(ConformalMesher::cellsContainingNodeOrLineElements(mesh).empty());
+}
+
+TEST_F(ConformalMesherTest, marksCellsWithStructuredWiresNextToConformalSurfaces)
+{
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(1.0);
+    mesh.coordinates = {
+        Relative({0.0, 0.0, 0.0}),
+        Relative({1.0, 0.0, 0.0}),
+        Relative({0.0, 0.0, 0.5}),
+        Relative({1.0, 0.0, 0.5}),
+        Relative({0.0, 1.0, 0.5}),
+    };
+    mesh.groups = {Group("surface", {
+        Element({0, 1}, Element::Type::Line),
+        Element({2, 3, 4}),
+    })};
+
+    EXPECT_EQ(
+        ConformalMesher::cellsContainingNodeOrLineElements(mesh),
+        std::set<Cell>({Cell({0, 0, 0})}));
+}
+
+TEST_F(ConformalMesherTest, consolidateRemovesTrianglesOnFacesWithStructuredQuads)
+{
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(1.0);
+    mesh.coordinates = {
+        Relative({0.0, 0.0, 1.0}),
+        Relative({1.0, 0.0, 1.0}),
+        Relative({1.0, 1.0, 1.0}),
+        Relative({0.0, 1.0, 1.0}),
+    };
+    const Element quad({0, 1, 2, 3});
+    mesh.groups = {Group("surface", {
+        quad,
+        Element({0, 1, 2}),
+        Element({2, 1, 0}),
+    })};
+
+    ConformalMesher::consolidateGridFaceTriangles(mesh);
+
+    EXPECT_EQ(Elements({quad}), mesh.groups[0].elements);
+}
+
+TEST_F(ConformalMesherTest, consolidateReplacesTrianglesCoveringAFaceByAQuad)
+{
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(1.0);
+    mesh.coordinates = {
+        Relative({0.0, 0.0, 1.0}),
+        Relative({1.0, 0.0, 1.0}),
+        Relative({1.0, 1.0, 1.0}),
+        Relative({0.0, 1.0, 1.0}),
+    };
+    // Both diagonals: the face covered twice.
+    mesh.groups = {Group("surface", {
+        Element({0, 1, 2}),
+        Element({0, 2, 3}),
+        Element({0, 1, 3}),
+        Element({1, 2, 3}),
+    })};
+
+    ConformalMesher::consolidateGridFaceTriangles(mesh);
+
+    ASSERT_EQ(1, mesh.groups[0].elements.size());
+    const Element& quad = mesh.groups[0].elements[0];
+    ASSERT_TRUE(quad.isQuad());
+    const Coordinate normal =
+        (mesh.coordinates[quad.vertices[1]] - mesh.coordinates[quad.vertices[0]])
+        ^ (mesh.coordinates[quad.vertices[2]] - mesh.coordinates[quad.vertices[0]]);
+    EXPECT_GT(normal[Z], 0.0);
+}
+
+TEST_F(ConformalMesherTest, consolidateKeepsPartialFacesAndVolumeGroups)
+{
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(1.0);
+    mesh.coordinates = {
+        Relative({0.0, 0.0, 1.0}),
+        Relative({1.0, 0.0, 1.0}),
+        Relative({1.0, 1.0, 1.0}),
+        Relative({0.0, 1.0, 1.0}),
+    };
+    mesh.groups = {
+        Group("half", {Element({0, 1, 2})}),
+        Group("volume", {Element({0, 1, 2}), Element({0, 2, 3})}),
+    };
+    const Mesh original = mesh;
+
+    ConformalMesher::consolidateGridFaceTriangles(mesh, {1});
+
+    EXPECT_EQ(original.groups, mesh.groups);
+}
+
 TEST_F(ConformalMesherTest, marksCellsWithInconsistentlyOrientedSurfaces)
 {
     Mesh mesh;
@@ -294,6 +408,115 @@ TEST_F(ConformalMesherTest, marksCellsWithInconsistentlyOrientedSurfaces)
     mesh.groups = {Group("surface", {
         Element({0, 1, 2}),
         Element({0, 1, 3}),
+    })};
+
+    EXPECT_EQ(
+        ConformalMesher::cellsWithInvalidSurfaceOrientations(mesh),
+        std::set<Cell>({Cell({0, 0, 0})}));
+}
+
+TEST_F(ConformalMesherTest, marksCellsNextToPartiallyFilledFaces)
+{
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(1.0);
+    mesh.coordinates = {
+        Relative({0.0, 0.0, 1.0}),
+        Relative({1.0, 0.0, 1.0}),
+        Relative({1.0, 1.0, 1.0}),
+    };
+    // Half of the face at z = 1 of cells (0, 0, 0) and (0, 0, 1).
+    mesh.groups = {Group("surface", {Element({0, 1, 2})})};
+
+    EXPECT_EQ(
+        ConformalMesher::cellsWithPartiallyFilledFaces(mesh),
+        std::set<Cell>({Cell({0, 0, 0}), Cell({0, 0, 1})}));
+}
+
+TEST_F(ConformalMesherTest, doesNotMarkCellsNextToFilledFaces)
+{
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(1.0);
+    mesh.coordinates = {
+        Relative({0.0, 0.0, 1.0}),
+        Relative({1.0, 0.0, 1.0}),
+        Relative({1.0, 1.0, 1.0}),
+        Relative({0.0, 1.0, 1.0}),
+        Relative({0.0, 0.0, 0.5}),
+        Relative({1.0, 0.0, 0.5}),
+        Relative({1.0, 1.0, 0.5}),
+    };
+    mesh.groups = {Group("surface", {
+        // The face at z = 1 filled by two triangles.
+        Element({0, 1, 2}),
+        Element({0, 2, 3}),
+        // Inside the cell, not in a face.
+        Element({4, 5, 6}),
+    })};
+
+    EXPECT_TRUE(ConformalMesher::cellsWithPartiallyFilledFaces(mesh).empty());
+}
+
+TEST_F(ConformalMesherTest, canStructurePartiallyFilledFaces)
+{
+    Mesh input;
+    input.grid = utils::GridTools::buildCartesianGrid(0.0, 3.0, 4);
+    input.coordinates = {
+        Coordinate({0.0, 0.0, 1.0}),
+        Coordinate({2.0, 0.0, 1.0}),
+        Coordinate({0.0, 2.0, 1.0}),
+    };
+    // Fills the face of cell column (0, 0) and half of (1, 0) and (0, 1).
+    input.groups = {Group("surface", {Element({0, 1, 2})})};
+
+    const auto partiallyFilledFaces = [](Mesh mesh) {
+        mesh.coordinates = utils::GridTools{mesh.grid}.absoluteToRelative(mesh.coordinates);
+        return ConformalMesher::cellsWithPartiallyFilledFaces(mesh);
+    };
+
+    ConformalMesherOptions options;
+    options.compress = false;
+    const Mesh conformal = ConformalMesher(input, options).mesh();
+    EXPECT_FALSE(partiallyFilledFaces(conformal).empty());
+
+    options.fillCellFaces = true;
+    const Mesh structured = ConformalMesher(input, options).mesh();
+    EXPECT_NE(0, structured.countElems());
+    EXPECT_TRUE(partiallyFilledFaces(structured).empty());
+    EXPECT_EQ(0, countMeshElementsIf(structured, isTriangle));
+}
+
+TEST_F(ConformalMesherTest, doesNotMarkCellsWithBackToBackStructuredQuads)
+{
+    // A thin wall staircases into two coincident quads facing opposite ways.
+    // That is valid staircased output and restructuring cannot change it.
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(1.0);
+    mesh.coordinates = {
+        Relative({0.0, 0.0, 1.0}),
+        Relative({1.0, 0.0, 1.0}),
+        Relative({1.0, 1.0, 1.0}),
+        Relative({0.0, 1.0, 1.0}),
+    };
+    mesh.groups = {Group("surface", {
+        Element({0, 1, 2, 3}),
+        Element({0, 3, 2, 1}),
+    })};
+
+    EXPECT_TRUE(ConformalMesher::cellsWithInvalidSurfaceOrientations(mesh).empty());
+}
+
+TEST_F(ConformalMesherTest, marksCellsWithBackToBackTriangles)
+{
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(1.0);
+    mesh.coordinates = {
+        Relative({0.0, 0.0, 0.5}),
+        Relative({1.0, 0.0, 0.5}),
+        Relative({1.0, 1.0, 0.5}),
+    };
+    mesh.groups = {Group("surface", {
+        Element({0, 1, 2}),
+        Element({0, 2, 1}),
     })};
 
     EXPECT_EQ(
@@ -918,6 +1141,64 @@ TEST_F(ConformalMesherTest, plateWithHole)
     }
 }
 
+TEST_F(ConformalMesherTest, plateWithHoleCanFillCellFaces)
+{
+    // The plate lies in the grid plane z = 0, so the cell faces along the
+    // hole are only partially covered unless they are structured.
+    const std::string inputFilename =
+        "testData/cases/plateWithHole/plate_with_hole.stl";
+    Mesh inputMesh = vtkIO::readInputMesh(inputFilename);
+    inputMesh.grid[X] = utils::GridTools::linspace(0.0, 100.0, 21);
+    inputMesh.grid[Y] = utils::GridTools::linspace(0.0, 100.0, 21);
+    inputMesh.grid[Z] = utils::GridTools::linspace(-10.0, 10.0, 3);
+
+    ConformalMesherOptions options;
+    options.compress = false;
+
+    const auto toRelative = [](Mesh mesh) {
+        mesh.coordinates = utils::GridTools{mesh.grid}.absoluteToRelative(mesh.coordinates);
+        return mesh;
+    };
+
+    const Mesh conformal = toRelative(ConformalMesher(inputMesh, options).mesh());
+    EXPECT_FALSE(ConformalMesher::cellsWithPartiallyFilledFaces(conformal).empty());
+
+    options.fillCellFaces = true;
+    const Mesh structured = toRelative(ConformalMesher(inputMesh, options).mesh());
+    ASSERT_NE(0, structured.countElems());
+    EXPECT_TRUE(ConformalMesher::cellsWithPartiallyFilledFaces(structured).empty());
+    EXPECT_TRUE(ConformalMesher::findNonConformalCells(structured).empty());
+}
+
+TEST_F(ConformalMesherTest, alhambraWithEdgePointsHasNoNonConformalCells)
+{
+    // Regression test for issue #94: cells breaking the conformal rules were
+    // left in the output after selective structuring.
+    // The issue's grid and one with twice its resolution.
+    for (const std::size_t refinement : {1, 2}) {
+        SCOPED_TRACE("refinement " + std::to_string(refinement));
+        const std::string inputFilename = "testData/cases/alhambra/alhambra.stl";
+        Mesh inputMesh = vtkIO::readInputMesh(inputFilename);
+        inputMesh.grid[X] = utils::GridTools::linspace(-60.0, 60.0, 60 * refinement + 1);
+        inputMesh.grid[Y] = utils::GridTools::linspace(-60.0, 60.0, 60 * refinement + 1);
+        inputMesh.grid[Z] = utils::GridTools::linspace(-9.36367, 18.72734, 15 * refinement + 1);
+
+        ConformalMesherOptions options;
+        options.snapperOptions.edgePoints = 10;
+        options.snapperOptions.forbiddenLength = 0.05;
+        options.compress = false;
+
+        Mesh mesh = ConformalMesher(inputMesh, options).mesh();
+        ASSERT_NE(0, mesh.countElems());
+
+        mesh.coordinates = utils::GridTools{mesh.grid}.absoluteToRelative(mesh.coordinates);
+        EXPECT_EQ(0, ConformalMesher::cellsWithMoreThanAVertexInsideEdge(mesh).size());
+        EXPECT_EQ(0, ConformalMesher::cellsWithMoreThanAPathPerFace(mesh).size());
+        EXPECT_EQ(0, ConformalMesher::cellsContainingNodeOrLineElements(mesh).size());
+        EXPECT_EQ(0, ConformalMesher::cellsWithInvalidSurfaceOrientations(mesh).size());
+    }
+}
+
 #endif
 
 // TEST_F(ConformalMesherTest, plane45_size05_grid_adapted) 
@@ -973,7 +1254,5 @@ TEST_F(ConformalMesherTest, plateWithHole)
     
 //     EXPECT_EQ(4, countMeshElementsIf(p, isTriangle));
 // }
-
-
 
 }
