@@ -874,35 +874,6 @@ std::set<Cell> ConformalMesher::cellsSharedByGroups(
     return sharedCells;
 }
 
-// An element can lie in several cells, for instance a triangle in a cell face.
-// Structuring only some of its cells keeps the copy of the others, so every
-// cell of an element in the set is added.
-std::set<Cell> addCellsSharingElements(const Mesh& mesh, const std::set<Cell>& cells)
-{
-    std::set<Cell> result = cells;
-    const GridTools gridTools(mesh.grid);
-    for (const Group& group : mesh.groups) {
-        const auto cellElements = gridTools.buildCellElemMap(group.elements, mesh.coordinates);
-        std::map<const Element*, std::vector<Cell>> elementCells;
-        for (const auto& [cell, elements] : cellElements) {
-            for (const Element* element : elements) {
-                elementCells[element].push_back(cell);
-            }
-        }
-        for (const Cell& cell : cells) {
-            const auto found = cellElements.find(cell);
-            if (found == cellElements.end()) {
-                continue;
-            }
-            for (const Element* element : found->second) {
-                const auto& sharing = elementCells[element];
-                result.insert(sharing.begin(), sharing.end());
-            }
-        }
-    }
-    return result;
-}
-
 // Adds the cells around the given ones that contain elements.
 std::set<Cell> addOccupiedNeighborCells(const Mesh& mesh, const std::set<Cell>& cells)
 {
@@ -1200,7 +1171,6 @@ Mesh ConformalMesher::mesh() const
         for (std::size_t layer = 0; layer < neighborLayers; ++layer) {
             cellsToStructure = addOccupiedNeighborCells(res, cellsToStructure);
         }
-        cellsToStructure = addCellsSharingElements(res, cellsToStructure);
         log("Restructuring non-conformal cells, pass " + std::to_string(pass)
             + ": " + std::to_string(nonConformalCells.size())
             + " non-conformal, " + std::to_string(cellsToStructure.size())
