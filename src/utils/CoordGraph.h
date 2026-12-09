@@ -10,6 +10,7 @@
 #include <boost/function.hpp>
 
 #include <iostream>
+#include <unordered_map>
 
 namespace meshlib {
 namespace utils {
@@ -36,7 +37,7 @@ typedef graph_traits<graph_t>::vertex_iterator vertex_iter;
 class CoordGraph {
 public:
     typedef std::pair<CoordinateId, CoordinateId> EdgeIds;
-    typedef std::map<CoordinateId, graph_t::vertex_descriptor> VertexMap;
+    typedef std::unordered_map<CoordinateId, graph_t::vertex_descriptor> VertexMap;
     typedef std::vector<CoordinateId> Path;
     typedef std::vector<Path> Paths;
 
@@ -85,6 +86,9 @@ public:
 private:
     VertexMap vertexMap_;
     graph_t graph_;
+
+    // The vertex of the id, added if missing.
+    graph_t::vertex_descriptor vertexOf_(const CoordinateId& id);
 
     std::vector<std::vector<VertexId>> findCycles_() const;
     IdSet getExtremes() const;

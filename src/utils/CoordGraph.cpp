@@ -115,11 +115,18 @@ CoordGraph::CoordGraph(const Paths& paths) {
     }
 }
 
+graph_t::vertex_descriptor CoordGraph::vertexOf_(const CoordinateId& id)
+{
+    const auto [it, inserted] = vertexMap_.try_emplace(id);
+    if (inserted) {
+        it->second = add_vertex(VertexId({ id }), graph_);
+    }
+    return it->second;
+}
+
 void CoordGraph::addVertex(const CoordinateId& id) 
 {
-    if (vertexMap_.find(id) == vertexMap_.end()) {
-        vertexMap_.emplace(id, add_vertex(VertexId({ id }), graph_));
-    }
+    vertexOf_(id);
 }
 
 void CoordGraph::addEdge(const CoordinateId& id1, const CoordinateId& id2) 
@@ -128,14 +135,9 @@ void CoordGraph::addEdge(const CoordinateId& id1, const CoordinateId& id2)
         throw std::runtime_error("Edges starting and finishing in same vertex are not allowed.");
     }
     
-    if (vertexMap_.count(id1) == 0) {
-        addVertex(id1);
-    }
-    if (vertexMap_.count(id2) == 0) {
-        addVertex(id2);
-    }
-    
-    add_edge(vertexMap_[id1], vertexMap_[id2], graph_);
+    const auto v1 = vertexOf_(id1);
+    const auto v2 = vertexOf_(id2);
+    add_edge(v1, v2, graph_);
 }
 
 void CoordGraph::removeVertex(const CoordinateId& id1)

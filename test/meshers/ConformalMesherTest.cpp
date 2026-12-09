@@ -905,6 +905,27 @@ TEST_F(ConformalMesherTest, staircasesPointVolumeDegeneration)
 
 #if APP_LOADED
 
+TEST_F(ConformalMesherTest, meshIsTheSameForAnyNumberOfThreads)
+{
+    Mesh inputMesh = vtkIO::readInputMesh("testData/cases/alhambra/alhambra.stl");
+    inputMesh.grid[X] = utils::GridTools::linspace(-60.0, 60.0, 61);
+    inputMesh.grid[Y] = utils::GridTools::linspace(-60.0, 60.0, 61);
+    inputMesh.grid[Z] = utils::GridTools::linspace(-9.36367, 18.72734, 16);
+    ConformalMesherOptions options;
+    options.snapperOptions.edgePoints = 10;
+    options.snapperOptions.forbiddenLength = 0.05;
+
+    const Mesh reference = withNumberOfThreads(1, [&] {
+        return ConformalMesher(inputMesh, options).mesh();
+    });
+    for (const int threads : {2, 7, 48}) {
+        SCOPED_TRACE("threads = " + std::to_string(threads));
+        EXPECT_EQ(reference, withNumberOfThreads(threads, [&] {
+            return ConformalMesher(inputMesh, options).mesh();
+        }));
+    }
+}
+
 TEST_F(ConformalMesherTest, sphere)
 {
     // Input
