@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <deque>
 #include <limits>
 #include <map>
 #include <optional>
@@ -95,6 +96,154 @@ std::optional<CoordinateId> bestVertexToRestore(
         }
     }
     return result;
+}
+
+// A boundary-contour vertex strictly inside a cell has no solver point of its
+// own. When a smooth arc (a hole in a plate, for instance) crosses a cell, its
+// vertices would be spread over the nearest cell edges one by one, which
+// leaves collinear slivers along those edges and breaks the one-vertex-per-edge
+// and one-path-per-face rules. Instead, every such vertex is mapped to the end
+// of its contour run (a vertex on a cell edge or corner) that is nearer along
+// the contour, and takes the snapped position of that end. The run then
+// collapses onto its chord.
+//
+// Only smooth runs that stay within a single cell and have a distinct end on
+// both sides are mapped. Anything else, such as a sharp corner of a
+// rectangular hole, keeps the closest-solver-point behaviour.
+std::map<CoordinateId, CoordinateId> findContourRunEnds(
+    const Mesh& mesh,
+    const utils::GridTools& gridTools)
+{
+    // Same threshold as the Smoother's default feature detection angle.
+    const double maxTurn = 30.0 * std::acos(-1.0) / 180.0;
+    constexpr double cellTolerance = 1e-8;
+
+    const auto isRunEnd = [&](CoordinateId id) {
+        const Relative& relative = mesh.coordinates[id];
+        return utils::GridTools::isRelativeInCellEdge(relative)
+            || utils::GridTools::isRelativeInCellCorner(relative);
+    };
+    const auto position = [&](CoordinateId id) {
+        return gridTools.getPos(mesh.coordinates[id]);
+    };
+
+    std::map<CoordinateId, CoordinateId> runEnds;
+    for (const Group& group : mesh.groups) {
+        std::map<std::pair<CoordinateId, CoordinateId>, std::size_t> uses;
+        for (const Element& element : group.elements) {
+            if (!element.isTriangle() && !element.isQuad()) {
+                continue;
+            }
+            const std::size_t size = element.vertices.size();
+            for (std::size_t k = 0; k < size; ++k) {
+                const CoordinateId first = element.vertices[k];
+                const CoordinateId second = element.vertices[(k + 1) % size];
+                if (first != second) {
+                    ++uses[std::minmax(first, second)];
+                }
+            }
+        }
+        std::map<CoordinateId, std::vector<CoordinateId>> contour;
+        for (const auto& [edge, count] : uses) {
+            if (count == 1) {
+                contour[edge.first].push_back(edge.second);
+                contour[edge.second].push_back(edge.first);
+            }
+        }
+
+        std::set<CoordinateId> visited;
+        for (const auto& [seed, seedNeighbours] : contour) {
+            if (isRunEnd(seed) || visited.count(seed) != 0
+                || seedNeighbours.size() != 2) {
+                continue;
+            }
+
+            // Walk both ways from the seed until a vertex on a cell edge or
+            // corner is found, giving run = {end, ..., seed, ..., end}.
+            std::deque<CoordinateId> run{ seed };
+            bool isOpenRun = true;
+            for (std::size_t side = 0; side < 2 && isOpenRun; ++side) {
+                CoordinateId previous = seed;
+                CoordinateId current = seedNeighbours[side];
+                for (;;) {
+                    if (side == 0) {
+                        run.push_front(current);
+                    } else {
+                        run.push_back(current);
+                    }
+                    if (isRunEnd(current)) {
+                        break;
+                    }
+                    const std::vector<CoordinateId>& next = contour.at(current);
+                    if (next.size() != 2) {
+                        isOpenRun = false;
+                        break;
+                    }
+                    const CoordinateId following =
+                        next[0] == previous ? next[1] : next[0];
+                    previous = current;
+                    current = following;
+                    if (current == seed) {
+                        isOpenRun = false;
+                        break;
+                    }
+                }
+            }
+            visited.insert(run.begin(), run.end());
+            if (!isOpenRun || run.front() == run.back()) {
+                continue;
+            }
+
+            std::array<double, 3> lowest;
+            std::array<double, 3> highest;
+            lowest.fill(std::numeric_limits<double>::max());
+            highest.fill(std::numeric_limits<double>::lowest());
+            for (const CoordinateId id : run) {
+                for (std::size_t axis = 0; axis < 3; ++axis) {
+                    lowest[axis] = std::min(lowest[axis], mesh.coordinates[id][axis]);
+                    highest[axis] = std::max(highest[axis], mesh.coordinates[id][axis]);
+                }
+            }
+            bool isInsideOneCell = true;
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                if (std::ceil(highest[axis] - cellTolerance)
+                    - std::floor(lowest[axis] + cellTolerance) > 1.0) {
+                    isInsideOneCell = false;
+                }
+            }
+            if (!isInsideOneCell) {
+                continue;
+            }
+
+            std::vector<double> arcLength(run.size(), 0.0);
+            for (std::size_t k = 1; k < run.size(); ++k) {
+                arcLength[k] = arcLength[k - 1]
+                    + (position(run[k]) - position(run[k - 1])).norm();
+            }
+            bool isSmooth = true;
+            for (std::size_t k = 1; k + 1 < run.size() && isSmooth; ++k) {
+                const Coordinate before = position(run[k]) - position(run[k - 1]);
+                const Coordinate after = position(run[k + 1]) - position(run[k]);
+                if (before.norm() <= utils::Geometry::NORM_TOLERANCE
+                    || after.norm() <= utils::Geometry::NORM_TOLERANCE) {
+                    continue;
+                }
+                const double cosine = std::clamp(
+                    before * after / (before.norm() * after.norm()), -1.0, 1.0);
+                isSmooth = std::acos(cosine) <= maxTurn;
+            }
+            if (!isSmooth) {
+                continue;
+            }
+
+            for (std::size_t k = 1; k + 1 < run.size(); ++k) {
+                runEnds[run[k]] = arcLength[k] <= arcLength.back() - arcLength[k]
+                    ? run.front()
+                    : run.back();
+            }
+        }
+    }
+    return runEnds;
 }
 
 } // namespace
@@ -201,6 +350,8 @@ void Snapper::snap()
     // Snaps using closest point
     utils::GridTools gT(mesh_.grid);
     std::vector<Relative> r = mesh_.coordinates;
+    const std::map<CoordinateId, CoordinateId> contourRunEnds =
+        findContourRunEnds(mesh_, gT);
 
     std::map<LinV, Coordinates> edgeToSnappedCoords;
 
@@ -226,6 +377,13 @@ void Snapper::snap()
     for (std::size_t i = 0; i < r.size(); i++) {
         Relative rel = r[i];
         if (!gT.isRelativeInCellEdge(rel) && !gT.isRelativeInCellCorner(rel)) {
+            const auto runEnd = contourRunEnds.find(i);
+            if (runEnd != contourRunEnds.end()) {
+                // The end of the run is on a cell edge or corner, so it has
+                // already been snapped.
+                r[i] = r[runEnd->second];
+                continue;
+            }
             Coordinate closest, solverPoint;
             Coordinates faceCoordinates;
             const Coordinates* preferredCoordinates = &r;
