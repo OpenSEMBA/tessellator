@@ -30,6 +30,22 @@ private:
 		CoordinateId id;
 	};
 
+	// End segments excluded by forbiddenLength that a volume coordinate may
+	// use. Start and End are the segments next to the corners at relative 0
+	// and 1 along the cell edge.
+	enum class EndSegments {
+		None,
+		Start,
+		End,
+		Both,
+	};
+
+	struct SolverPoints
+	{
+		Coordinates points;
+		std::map<Coordinate, std::set<LinV>> coordsToEdge;
+	};
+
 	Mesh mesh_;
 	SnapperOptions opts_;
 	SurfaceInversionPolicy surfaceInversionPolicy_;
@@ -41,11 +57,11 @@ private:
 		const utils::GridTools& gT,
 		const Coordinates* preferredCoordinates = nullptr) const;
 
-	// For volume coordinates (issue #30) the list also contains points inside
-	// the end segments excluded by forbiddenLength.
-	std::pair<Coordinates, std::map<Coordinate, std::set<LinV>>> buildListOfValidSolverPoints(
-		bool forVolume = false) const;
+	SolverPoints buildListOfValidSolverPoints(
+		EndSegments endSegments = EndSegments::None) const;
 	std::vector<bool> findVolumeOnlyCoordinates() const;
+	std::vector<EndSegments> findVolumeEndSegments(
+		const std::vector<bool>& volumeOnly) const;
 
 
 	void snap();
