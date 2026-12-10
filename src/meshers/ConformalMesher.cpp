@@ -876,7 +876,9 @@ Mesh ConformalMesher::mesh() const
     const Mesh conformalMeshBeforeSnapping = res;
 
     log("Snapping.", 1);
-    const Snapper snapper(res, opts_.snapperOptions);
+    auto snapperOpts = opts_.snapperOptions;
+    snapperOpts.volumeGroups = opts_.volumeGroups;
+    const Snapper snapper(res, snapperOpts);
     res = snapper.getMesh();
 
     Mesh conformalMeshBeforeStructuring = res;

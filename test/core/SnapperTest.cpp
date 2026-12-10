@@ -8,6 +8,8 @@
 #include "utils/MeshTools.h"
 
 #include <algorithm>
+#include <array>
+#include <limits>
 
 
 #if APP_LOADED
@@ -208,6 +210,227 @@ TEST_F(SnapperTest, rejectsSnapsThatInvertIncidentTriangles)
     EXPECT_EQ(
         snapper.getCellsToStaircase(),
         std::set<Cell>({Cell({0, 0, 0})}));
+}
+
+namespace {
+
+// With forbiddenLength = 0.25 and edgePoints = 4 the surface solver points
+// along a cell edge are {0, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 1}. Volumes
+// continue the 0.1 lattice into the end segments covered by the volume:
+// {0.05, 0.15} next to the corner at 0 and {0.85, 0.95} next to the one at 1.
+SnapperOptions endSegmentOptions()
+{
+    SnapperOptions options;
+    options.edgePoints = 4;
+    options.forbiddenLength = 0.25;
+    return options;
+}
+
+// Closed box [xIni, xEnd] x [0, 1] x [0, 1] with outward facing triangles.
+// The faces x = xIni and x = xEnd hold vertices on the cell edges with
+// y, z in {0, 1}, which is where the end segment snaps happen.
+Mesh buildBoxShell(double xIni, double xEnd)
+{
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(1.0);
+    mesh.coordinates = {
+        Relative({ xIni, 0.0, 0.0 }),
+        Relative({ xIni, 1.0, 0.0 }),
+        Relative({ xIni, 1.0, 1.0 }),
+        Relative({ xIni, 0.0, 1.0 }),
+        Relative({ xEnd, 0.0, 0.0 }),
+        Relative({ xEnd, 1.0, 0.0 }),
+        Relative({ xEnd, 1.0, 1.0 }),
+        Relative({ xEnd, 0.0, 1.0 }),
+    };
+    mesh.groups = { Group("volume", {
+        Element({ 0, 3, 2 }), Element({ 0, 2, 1 }),
+        Element({ 4, 5, 6 }), Element({ 4, 6, 7 }),
+        Element({ 0, 4, 7 }), Element({ 0, 7, 3 }),
+        Element({ 1, 2, 6 }), Element({ 1, 6, 5 }),
+        Element({ 0, 1, 5 }), Element({ 0, 5, 4 }),
+        Element({ 3, 7, 6 }), Element({ 3, 6, 2 }),
+    }) };
+    return mesh;
+}
+
+std::pair<double, double> groupXRange(const Mesh& mesh, GroupId groupId)
+{
+    std::pair<double, double> range{
+        std::numeric_limits<double>::max(),
+        -std::numeric_limits<double>::max() };
+    for (const Element& element : mesh.groups[groupId].elements) {
+        for (CoordinateId vertex : element.vertices) {
+            range.first = std::min(range.first, mesh.coordinates[vertex][X]);
+            range.second = std::max(range.second, mesh.coordinates[vertex][X]);
+        }
+    }
+    return range;
+}
+
+Coordinate snappedNode(const Mesh& mesh, GroupId groupId)
+{
+    return mesh.coordinates[mesh.groups[groupId].elements[0].vertices[0]];
+}
+
+} // namespace
+
+TEST_F(SnapperTest, volumeGroupSnapsInsideEndSegmentsOnlyTowardsTheVolume)
+{
+    struct Case
+    {
+        double xIni;
+        double xEnd;
+        std::pair<double, double> expectedSurface;
+        std::pair<double, double> expectedVolume;
+    };
+    const std::vector<Case> cases = {
+        // The corner at x = 0 is covered by the volume, so the x = 0.13 face
+        // may use the end segment points {0.05, 0.15}; 0.15 is the nearest.
+        { 0.00, 0.13, { 0.00, 0.25 }, { 0.00, 0.15 } },
+        // The corner at x = 1 is covered by the volume, so the x = 0.87 face
+        // may use the end segment points {0.85, 0.95}; 0.85 is the nearest.
+        { 0.87, 1.00, { 0.75, 1.00 }, { 0.85, 1.00 } },
+        // The corner at x = 1 is not covered by the volume: snapping the
+        // x = 0.87 face to 0.85 or 0.95 would leave a PEC-free segment
+        // shorter than forbiddenLength.
+        { 0.00, 0.87, { 0.00, 0.75 }, { 0.00, 0.75 } },
+        // Same on the other side: the corner at x = 0 is not covered.
+        { 0.13, 1.00, { 0.25, 1.00 }, { 0.25, 1.00 } },
+    };
+    for (const Case& c : cases) {
+        const std::string trace = "box [" + std::to_string(c.xIni) + ", "
+            + std::to_string(c.xEnd) + "]";
+        const Mesh box = buildBoxShell(c.xIni, c.xEnd);
+
+        {
+            SCOPED_TRACE(trace + " as surface");
+            const std::pair<double, double> surface =
+                groupXRange(Snapper(box, endSegmentOptions()).getMesh(), 0);
+            EXPECT_NEAR(c.expectedSurface.first, surface.first, 1e-9);
+            EXPECT_NEAR(c.expectedSurface.second, surface.second, 1e-9);
+        }
+        {
+            SCOPED_TRACE(trace + " as volume");
+            SnapperOptions options = endSegmentOptions();
+            options.volumeGroups = { 0 };
+            const std::pair<double, double> volume =
+                groupXRange(Snapper(box, options).getMesh(), 0);
+            EXPECT_NEAR(c.expectedVolume.first, volume.first, 1e-9);
+            EXPECT_NEAR(c.expectedVolume.second, volume.second, 1e-9);
+        }
+    }
+}
+
+TEST_F(SnapperTest, faceSharedWithSurfaceKeepsSurfaceRestriction)
+{
+    // The x = 0.13 face of a box whose corner at x = 0 is covered by the
+    // volume may use the end segment point 0.15. Coordinates also used by a
+    // surface keep the surface restriction.
+    Mesh mesh = buildBoxShell(0.0, 0.13);
+    mesh.groups.push_back(Group("surface", {
+        Element({ 4 }, Element::Type::Node),
+        Element({ 5 }, Element::Type::Node),
+        Element({ 6 }, Element::Type::Node),
+        Element({ 7 }, Element::Type::Node),
+    }));
+    SnapperOptions options = endSegmentOptions();
+    options.volumeGroups = { 0 };
+
+    const std::pair<double, double> range =
+        groupXRange(Snapper(mesh, options).getMesh(), 0);
+
+    EXPECT_NEAR(0.00, range.first, 1e-9);
+    EXPECT_NEAR(0.25, range.second, 1e-9);
+}
+
+TEST_F(SnapperTest, surfaceInteriorPointsDoNotReuseVolumeOnlySnaps)
+{
+    // The x = 0.13 face of the box snaps to (0.15, 0, 0), which is forbidden
+    // for surfaces. An interior surface point must not reuse that position,
+    // while an interior volume point at the same place may.
+    Mesh mesh = buildBoxShell(0.0, 0.13);
+    mesh.coordinates.push_back(Relative({ 0.16, 0.02, 0.02 }));
+    mesh.coordinates.push_back(Relative({ 0.16, 0.02, 0.02 }));
+    mesh.groups.push_back(
+        Group("surface", { Element({ 8 }, Element::Type::Node) }));
+    mesh.groups.push_back(
+        Group("volumeInterior", { Element({ 9 }, Element::Type::Node) }));
+    SnapperOptions options = endSegmentOptions();
+    options.volumeGroups = { 0, 2 };
+
+    const Mesh result = Snapper(mesh, options).getMesh();
+
+    EXPECT_NEAR(0.15, groupXRange(result, 0).second, 1e-9);
+    EXPECT_LT(
+        (snappedNode(result, 1) - Coordinate({ 0.25, 0.0, 0.0 })).norm(),
+        1e-9);
+    EXPECT_LT(
+        (snappedNode(result, 2) - Coordinate({ 0.15, 0.0, 0.0 })).norm(),
+        1e-9);
+}
+
+TEST_F(SnapperTest, conflictingVolumeNormalsKeepSurfaceRestriction)
+{
+    // Two volume triangles meeting at a coordinate on the cell edge with
+    // opposite normals along x. The covered side cannot be told from them, so
+    // the coordinate keeps the surface restriction.
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(1.0);
+    mesh.coordinates = {
+        Relative({ 0.13, 0.0, 0.0 }),
+        Relative({ 0.90, 0.4, 0.4 }),
+        Relative({ 0.90, 0.0, 0.4 }),
+        Relative({ 0.90, 0.4, 0.0 }),
+    };
+    mesh.groups = { Group("volume", {
+        Element({ 0, 1, 2 }),
+        Element({ 0, 1, 3 }),
+    }) };
+    SnapperOptions options = endSegmentOptions();
+    options.volumeGroups = { 0 };
+
+    const Mesh result = Snapper(mesh, options).getMesh();
+
+    ASSERT_FALSE(result.groups[0].elements.empty());
+    EXPECT_NEAR(0.25, snappedNode(result, 0)[X], 1e-9);
+}
+
+TEST_F(SnapperTest, volumeWithoutIncidentTrianglesKeepsSurfaceRestriction)
+{
+    // Without volume triangles the covered side of the edge cannot be told,
+    // so the coordinate keeps the surface restriction.
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(1.0);
+    mesh.coordinates = { Relative({ 0.16, 0.0, 0.0 }) };
+    mesh.groups = { Group("volume", { Element({ 0 }, Element::Type::Node) }) };
+    SnapperOptions options = endSegmentOptions();
+    options.volumeGroups = { 0 };
+
+    const Mesh result = Snapper(mesh, options).getMesh();
+
+    EXPECT_NEAR(0.25, snappedNode(result, 0)[X], 1e-9);
+}
+
+TEST_F(SnapperTest, volumeVertexOnCellFaceKeepsSurfaceRestriction)
+{
+    // A vertex on the z = 0 cell face is snapped onto a cell edge, but which
+    // edge, and so which side of it is covered, is only known after snapping.
+    // It keeps the surface solver points: the end segment point (1, 0.05, 0)
+    // is nearer, but would leave a PEC-free segment shorter than
+    // forbiddenLength if that end of the edge is not covered by the volume.
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(1.0);
+    mesh.coordinates = { Relative({ 0.96, 0.08, 0.0 }) };
+    mesh.groups = { Group("volume", { Element({ 0 }, Element::Type::Node) }) };
+    SnapperOptions options = endSegmentOptions();
+    options.volumeGroups = { 0 };
+
+    const Mesh result = Snapper(mesh, options).getMesh();
+
+    EXPECT_LT(
+        (snappedNode(result, 0) - Coordinate({ 1.0, 0.0, 0.0 })).norm(),
+        1e-9);
 }
 
 TEST_F(SnapperTest, smoothContourArcInsideACellCollapsesOntoItsChord)
