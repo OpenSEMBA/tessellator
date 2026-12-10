@@ -349,9 +349,11 @@ std::vector<Snapper::EndSegments> Snapper::findVolumeEndSegments(
         }
         const Relative& rel = mesh_.coordinates[i];
         if (!utils::GridTools::isRelativeInCellEdge(rel)) {
-            // Points off the cell edges can use every end segment: they do
-            // not split a cell edge into a short segment.
-            res[i] = EndSegments::Both;
+            // Points off the cell edges are snapped onto a cell edge too, but
+            // which edge, and so which of its ends is covered, is only known
+            // after snapping. They keep the surface solver points and may
+            // still reuse the end segment positions already taken by volume
+            // coordinates on the cell edges, which were checked there.
             continue;
         }
         const Axis axis = utils::GridTools::getCellEdgeAxis(rel).second;
