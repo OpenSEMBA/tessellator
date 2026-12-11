@@ -178,6 +178,14 @@ std::optional<CellBox> toCellBox(
     return box;
 }
 
+// Canonical order of boxes, whatever the order they were given in.
+bool boxLess(const CellBox& first, const CellBox& second) {
+    return std::tie(first.lower[Z], first.lower[Y], first.lower[X],
+                    first.upper[Z], first.upper[Y], first.upper[X])
+         < std::tie(second.lower[Z], second.lower[Y], second.lower[X],
+                    second.upper[Z], second.upper[Y], second.upper[X]);
+}
+
 // Merges the boxes with the same cross-section orthogonal to the axis that
 // touch or overlap along it. Returns true if any box was absorbed.
 bool mergeBoxesAlongAxis(std::vector<CellBox>& boxes, Axis axis) {
@@ -234,13 +242,7 @@ std::vector<CellBox> mergeBoxes(std::vector<CellBox> boxes) {
         }
     }
     // Emit boxes in a canonical order, whatever the order of the input.
-    std::sort(boxes.begin(), boxes.end(),
-        [](const CellBox& first, const CellBox& second) {
-            return std::tie(first.lower[Z], first.lower[Y], first.lower[X],
-                            first.upper[Z], first.upper[Y], first.upper[X])
-                 < std::tie(second.lower[Z], second.lower[Y], second.lower[X],
-                            second.upper[Z], second.upper[Y], second.upper[X]);
-        });
+    std::sort(boxes.begin(), boxes.end(), boxLess);
     return boxes;
 }
 
