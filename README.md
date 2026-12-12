@@ -149,8 +149,8 @@ This optional entry configures the meshing algorithm and its options. If not spe
 **Mesher options:**
 
 For **staircase** mesher:
-- `compress`: (boolean, default: true) Merges compatible adjacent surfaces and lines to minimize exported element counts
-- `splitHexahedra`: (boolean, default: false) Splits filled volumes into one conforming hexahedron per occupied grid cell
+- `compress`: (boolean, default: true) Merges compatible adjacent surfaces and lines to minimize exported element counts. In volume objects it also merges the hexahedra that fill the volume into fewer, larger boxes: hexahedra that have the same cross-section along one axis and touch along it are merged, so the cells they fill do not change. Merged hexahedra can span several grid cells and do not necessarily share whole faces with their neighbors.
+- `splitHexahedra`: (boolean, default: false) Splits filled volumes into one conforming hexahedron per occupied grid cell. Volume hexahedra are not merged when it is enabled, regardless of `compress`.
 - `decimalPlacesInCollapser`: (non-negative integer, default: `4`) Number of decimal places used when collapsing nearby vertices after slicing
 - `embedded`: (optional string, default: unset) Enables embedded line or embedded surface processing for a line object. Use `"line"` to keep the line output and require it to be embedded in a staircase surface, or `"surface"` to replace the line with a continuous one-quad-wide strip of surface quads. The line must lie on a non-ghost staircase surface object. Surface mode repairs short one-cell staircasing mismatches by snapping the path to nearby host edges and selects strip quads on the side closest to the original polyline; line mode remains strict. Invalid values and lines that cannot be embedded produce an error.
 - `embeddedAllowOnSurfacePerimeter`: (boolean, default: `false`) When false, an embedded line running along the perimeter of its host surface produces an error. Set to true to allow it.

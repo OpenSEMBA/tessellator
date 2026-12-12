@@ -1,8 +1,11 @@
 #include "Compressor.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <optional>
 #include <queue>
+#include <tuple>
 
 #include "types/Mesh.h"
 #include "utils/GridTools.h"
@@ -114,6 +117,184 @@ std::size_t Compressor::compressLinesInMesh(Mesh& mesh, const std::vector<Elemen
     return totalOriginal - totalCompressed;
 }
 
+namespace {
+
+// Offsets, in cells, of the corners of a hexahedron from the lower corner of
+// its box, in hexahedron vertex order: the bottom face followed by the top face.
+constexpr std::array<std::array<int, 3>, 8> hexahedronCorners{{
+    {{0, 0, 0}}, {{1, 0, 0}}, {{1, 1, 0}}, {{0, 1, 0}},
+    {{0, 0, 1}}, {{1, 0, 1}}, {{1, 1, 1}}, {{0, 1, 1}}
+}};
+
+// Box of grid cells covered by a hexahedron. Upper bounds are exclusive.
+struct CellBox {
+    std::array<CellDir, 3> lower;
+    std::array<CellDir, 3> upper;
+    std::array<CoordinateId, 8> corners;
+};
+
+std::optional<CellBox> toCellBox(
+        const Element& element,
+        const std::vector<Relative>& coords) {
+    if (!element.isHexahedron()) {
+        return std::nullopt;
+    }
+
+    std::array<std::array<CellDir, 3>, 8> cells;
+    CellBox box;
+    for (std::size_t k = 0; k < 8; k++) {
+        const CoordinateId id = element.vertices[k];
+        if (id >= coords.size()) {
+            return std::nullopt;
+        }
+        for (Axis d = X; d <= Z; d++) {
+            const double rounded = std::round(coords[id][d]);
+            if (!utils::GridTools::approxDir(coords[id][d], rounded)) {
+                return std::nullopt;
+            }
+            cells[k][d] = static_cast<CellDir>(rounded);
+        }
+        box.corners[k] = id;
+    }
+
+    box.lower = cells[0];
+    box.upper = cells[6];
+    for (Axis d = X; d <= Z; d++) {
+        if (box.upper[d] <= box.lower[d]) {
+            return std::nullopt;
+        }
+    }
+    // Vertices in any other order, or off the corners of the box, would not
+    // survive being rebuilt from the box.
+    for (std::size_t k = 0; k < 8; k++) {
+        for (Axis d = X; d <= Z; d++) {
+            const CellDir expected =
+                hexahedronCorners[k][d] != 0 ? box.upper[d] : box.lower[d];
+            if (cells[k][d] != expected) {
+                return std::nullopt;
+            }
+        }
+    }
+    return box;
+}
+
+// Canonical order of boxes, whatever the order they were given in.
+bool boxLess(const CellBox& first, const CellBox& second) {
+    return std::tie(first.lower[Z], first.lower[Y], first.lower[X],
+                    first.upper[Z], first.upper[Y], first.upper[X])
+         < std::tie(second.lower[Z], second.lower[Y], second.lower[X],
+                    second.upper[Z], second.upper[Y], second.upper[X]);
+}
+
+// Merges the boxes with the same cross-section orthogonal to the axis that
+// touch or overlap along it. Returns true if any box was absorbed.
+bool mergeBoxesAlongAxis(std::vector<CellBox>& boxes, Axis axis) {
+    if (boxes.size() < 2) {
+        return false;
+    }
+    const Axis b = (axis + 1) % 3;
+    const Axis c = (axis + 2) % 3;
+
+    // Stable, so that the vertex ids of duplicated boxes are chosen in the
+    // order the boxes were given.
+    std::stable_sort(boxes.begin(), boxes.end(),
+        [&](const CellBox& first, const CellBox& second) {
+            return std::tie(first.lower[b], first.upper[b],
+                            first.lower[c], first.upper[c],
+                            first.lower[axis])
+                 < std::tie(second.lower[b], second.upper[b],
+                            second.lower[c], second.upper[c],
+                            second.lower[axis]);
+        });
+
+    std::size_t last = 0;
+    for (std::size_t i = 1; i < boxes.size(); i++) {
+        CellBox& merged = boxes[last];
+        const CellBox& next = boxes[i];
+        const bool sameCrossSection =
+            merged.lower[b] == next.lower[b] && merged.upper[b] == next.upper[b] &&
+            merged.lower[c] == next.lower[c] && merged.upper[c] == next.upper[c];
+        if (!sameCrossSection || next.lower[axis] > merged.upper[axis]) {
+            boxes[++last] = next;
+            continue;
+        }
+        if (next.upper[axis] > merged.upper[axis]) {
+            merged.upper[axis] = next.upper[axis];
+            for (std::size_t k = 0; k < 8; k++) {
+                if (hexahedronCorners[k][axis] != 0) {
+                    merged.corners[k] = next.corners[k];
+                }
+            }
+        }
+    }
+
+    const bool absorbed = last + 1 < boxes.size();
+    boxes.resize(last + 1);
+    return absorbed;
+}
+
+std::vector<CellBox> mergeBoxes(std::vector<CellBox> boxes) {
+    bool merged = true;
+    while (merged) {
+        merged = false;
+        for (Axis axis = X; axis <= Z; axis++) {
+            merged = mergeBoxesAlongAxis(boxes, axis) || merged;
+        }
+    }
+    // Emit boxes in a canonical order, whatever the order of the input.
+    std::sort(boxes.begin(), boxes.end(), boxLess);
+    return boxes;
+}
+
+Element toHexahedron(const CellBox& box) {
+    Element hexahedron;
+    hexahedron.type = Element::Type::Volume;
+    hexahedron.vertices.assign(box.corners.begin(), box.corners.end());
+    return hexahedron;
+}
+
+}
+
+std::size_t Compressor::compressVolumesInMesh(Mesh& mesh) {
+    std::size_t totalOriginal = 0;
+    std::size_t totalCompressed = 0;
+
+    for (Group& group : mesh.groups) {
+        std::vector<CellBox> boxes;
+        std::vector<char> isBox(group.elements.size(), 0);
+        for (ElementId e = 0; e < group.elements.size(); e++) {
+            if (const auto box = toCellBox(group.elements[e], mesh.coordinates)) {
+                boxes.push_back(*box);
+                isBox[e] = 1;
+            }
+        }
+
+        if (boxes.empty()) {
+            continue;
+        }
+
+        totalOriginal += boxes.size();
+        const std::vector<CellBox> compressedBoxes = mergeBoxes(std::move(boxes));
+        totalCompressed += compressedBoxes.size();
+
+        // The merged boxes take the place of the boxes they replace, so the
+        // elements that cannot be merged keep their relative positions.
+        std::vector<Element> newElements;
+        newElements.reserve(group.elements.size());
+        std::size_t boxIdx = 0;
+        for (ElementId e = 0; e < group.elements.size(); e++) {
+            if (isBox[e] == 0) {
+                newElements.push_back(std::move(group.elements[e]));
+            } else if (boxIdx < compressedBoxes.size()) {
+                newElements.push_back(toHexahedron(compressedBoxes[boxIdx++]));
+            }
+        }
+        group.elements = std::move(newElements);
+    }
+
+    return totalOriginal - totalCompressed;
+}
+
 std::vector<Element> Compressor::compressLines_(
         const std::vector<Relative>& coords,
         const std::vector<Element>& lines) {
@@ -124,10 +305,11 @@ std::vector<Element> Compressor::compressLines_(
         std::array<Cell, 2> auxCells;
         auxCells[0] = utils::GridTools::toCell(coords[lines[l].vertices[0]]);
         auxCells[1] = utils::GridTools::toCell(coords[lines[l].vertices[1]]);
-        GridLine gridLine;
+        GridLine gridLine{};
         Sign sign = 1;
         Axis direction = 0;
-        for (Axis d = X; X <= Z; d++) {
+        bool alongAxis = false;
+        for (Axis d = X; d <= Z; d++) {
             if (auxCells[0](d) != auxCells[1](d)) {
                 if (auxCells[0](d) > auxCells[1](d)) {
                     sign = -1;
@@ -137,8 +319,14 @@ std::vector<Element> Compressor::compressLines_(
                 Axis d2 = (d + 2) % 3;
                 gridLine[0] = auxCells[0](d1);
                 gridLine[1] = auxCells[0](d2);
+                alongAxis = true;
                 break;
             }
+        }
+        // A line inside a single cell has no direction to be merged along.
+        if (!alongAxis) {
+            result.push_back(lines[l]);
+            continue;
         }
         signDirLines[std::make_pair(gridLine,
                                      std::make_pair(sign, direction))].push_back(l);
