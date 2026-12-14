@@ -21,6 +21,7 @@ When using presets, make sure to define the environment variable `VCPKG_ROOT` to
 The standard presets build without CGAL; use the `gnu-cgal` preset for the optional CGAL algorithms.
 The launcher application is enabled by default (`TESSELLATOR_ENABLE_APP=ON`) and
 requires VTK 7.1 or newer. CMake fails during configuration when the launcher is enabled but VTK is unavailable. To build the mesh library and its non-app tests without VTK, configure with `-DTESSELLATOR_ENABLE_APP=OFF`.
+Meshing runs in parallel with OpenMP when the compiler supports it (`TESSELLATOR_ENABLE_OPENMP=ON` by default); the output is the same for any number of threads. Set the `OMP_NUM_THREADS` environment variable to limit the threads, or configure with `-DTESSELLATOR_ENABLE_OPENMP=OFF` to build without OpenMP.
 
 For a clean build with the launcher enabled:
 
@@ -149,8 +150,8 @@ This optional entry configures the meshing algorithm and its options. If not spe
 **Mesher options:**
 
 For **staircase** mesher:
-- `compress`: (boolean, default: true) Merges compatible adjacent surfaces and lines to minimize exported element counts
-- `splitHexahedra`: (boolean, default: false) Splits filled volumes into one conforming hexahedron per occupied grid cell
+- `compress`: (boolean, default: true) Merges compatible adjacent surfaces and lines to minimize exported element counts. In volume objects it also merges the hexahedra that fill the volume into fewer, larger boxes: hexahedra that have the same cross-section along one axis and touch along it are merged, so the cells they fill do not change. Merged hexahedra can span several grid cells and do not necessarily share whole faces with their neighbors.
+- `splitHexahedra`: (boolean, default: false) Splits filled volumes into one conforming hexahedron per occupied grid cell. Volume hexahedra are not merged when it is enabled, regardless of `compress`.
 - `decimalPlacesInCollapser`: (non-negative integer, default: `4`) Number of decimal places used when collapsing nearby vertices after slicing
 - `embedded`: (optional string, default: unset) Enables embedded line or embedded surface processing for a line object. Use `"line"` to keep the line output and require it to be embedded in a staircase surface, or `"surface"` to replace the line with a continuous one-quad-wide strip of surface quads. The line must lie on a non-ghost staircase surface object. Surface mode repairs short one-cell staircasing mismatches by snapping the path to nearby host edges and selects strip quads on the side closest to the original polyline; line mode remains strict. Invalid values and lines that cannot be embedded produce an error.
 - `embeddedAllowOnSurfacePerimeter`: (boolean, default: `false`) When false, an embedded line running along the perimeter of its host surface produces an error. Set to true to allow it.

@@ -15,3 +15,7 @@ add_library(tessellator-core
 
 target_link_libraries(tessellator-core 
     tessellator-utils)
+
+if(TESSELLATOR_ENABLE_OPENMP AND OpenMP_CXX_FOUND)
+    target_link_libraries(tessellator-core OpenMP::OpenMP_CXX)
+endif()

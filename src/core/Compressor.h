@@ -18,6 +18,18 @@ public:
     // Returns number of lines merged (original_count - compressed_count)
     static std::size_t compressLinesInMesh(Mesh& mesh, const std::vector<Element::Type> & dimensionPolicy = {});
 
+    // Merge hexahedra that fill whole grid cells into fewer, larger boxes.
+    // Coordinates must be relative, as for the other compressions. Only
+    // hexahedra whose eight vertices are the corners of a box of grid cells,
+    // in the usual hexahedron vertex order, are merged; any other element is
+    // left untouched. Boxes of a group are merged when they have the same
+    // cross-section along one axis and touch or overlap along it, so the
+    // occupied cells never change. Groups are compressed independently.
+    // Merged boxes reuse the vertex ids of the hexahedra they replace, so no
+    // coordinates are added.
+    // Returns number of hexahedra merged (original_count - compressed_count)
+    static std::size_t compressVolumesInMesh(Mesh& mesh);
+
 private:
     // Group surfaces by (grid_plane, sign, axis) and compress each group
     static std::vector<Element> compressSurfaces_(
@@ -29,6 +41,23 @@ private:
         std::vector<Relative>& coords,
         const std::pair<Sign, Axis>& signDir,
         const std::vector<Element>& surfs);
+
+    // Connected components of surfaces sharing edges, by ascending smallest id
+    static std::vector<std::vector<ElementId>> connectedComponents_(
+        const std::vector<Element>& surfaces);
+
+    // Maximal rectangles covering connected coplanar surfaces
+    static std::vector<PlaneSurface> maximalRectanglesOf_(
+        const std::vector<Relative>& coords,
+        const std::pair<Sign, Axis>& signDir,
+        const std::vector<Element>& surfs);
+
+    // Surfaces of the rectangles, reusing the coordinates of the surfaces
+    static std::vector<Element> buildSurfacesFromRectangles_(
+        std::vector<Relative>& coords,
+        const std::pair<Sign, Axis>& signDir,
+        const std::vector<Element>& surfs,
+        const std::vector<PlaneSurface>& maximalRectangles);
 
     // Compress connected coplanar surfaces using contour detection
     static std::vector<Element> compressConnectedSurfaces_(

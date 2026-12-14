@@ -40,42 +40,48 @@ private:
 
     using RelativePairSet = std::set<std::pair<Relative, Relative>>;
 
-    void processTriangleAndAddToGroup(const Element& triangle, const Relatives& originalRelatives, Group& group);
+    void processTriangleAndAddToGroup(
+        const Element& triangle,
+        const Relatives& originalRelatives,
+        Relatives& resultRelatives,
+        Group& group
+    ) const;
     void processLineAndAddToGroup(
         const Element& line,
         const Relatives& originalRelatives,
         Relatives& resultRelatives,
         Group& group
-    );
+    ) const;
     void processLineAndAddToGroup(
         CoordinateId startVertex,
         CoordinateId endVertex,
         const Relatives& originalRelatives,
         Relatives& resultRelatives,
         Group& group
-    );
+    ) const;
     void processNodeAndAddToGroup(
         const Element& node,
         const Relatives& originalRelative,
         Relatives& resultRelatives,
         Group& group
-    );
+    ) const;
     bool isEdgePartOfCellSurface(const Element& edge, const RelativeIds &surfaceRelativeIds) const;
     void filterSurfacesFromRelativeIds(
         const std::map<Surfel, IdSet>& idSetByCellSurface,
         std::map<Surfel, RelativeIds>& relativeIdsByCellSurface
-    );
+    ) const;
     void addNewRelativeToGroupUsingBarycentre(
         const RelativeIds& triangleVertices,
         const Relatives& originalRelatives,
         Relatives& staircasedRelatives,
-        Group& group);
-    std::size_t calculateDifferenceBetweenCells(const Cell& firstCell, const Cell& secondCell);
-    std::vector<Axis> calculateDifferentAxesBetweenCells(const Cell& firstCell, const Cell& secondCell);
-    std::vector<Axis> calculateEqualAxesBetweenCells(const Cell& firstCell, const Cell& secondCell);
-    std::vector<Cell> calculateMiddleCellsBetweenTwoRelatives(Relative& startExtreme, Relative& endExtreme);
-    void calculateRelativeIdSetByCellSurface(const Relatives& relatives, std::map<Surfel, IdSet>& relativesByCellSurface);
+        Group& group) const;
+    std::size_t calculateDifferenceBetweenCells(const Cell& firstCell, const Cell& secondCell) const;
+    std::vector<Axis> calculateDifferentAxesBetweenCells(const Cell& firstCell, const Cell& secondCell) const;
+    std::vector<Axis> calculateEqualAxesBetweenCells(const Cell& firstCell, const Cell& secondCell) const;
+    std::vector<Cell> calculateMiddleCellsBetweenTwoRelatives(Relative& startExtreme, Relative& endExtreme) const;
+    void calculateRelativeIdSetByCellSurface(const Relatives& relatives, std::map<Surfel, IdSet>& relativesByCellSurface) const;
     void fillGaps(const RelativePairSet boundaryCoordinatePairs);
+    void fillGapsByInserting(const RelativePairSet& boundaryCoordinatePairs);
     std::pair<Element, Relatives> obtainNewIndexForElement(const Element& e, const std::set<Cell>& cellsToStructure, CoordinateMap& coordinateMap);
     bool isAllCoordinatesOnTheSameCellBoundary(const Element& newElement, const std::set<Cell>& cellsToStructure);
     std::set<Element> getElementsConvertedInLines(const Cell cell, const std::map<Cell, std::vector<const Element*>>& cellElemMap);

@@ -15,3 +15,7 @@ if(TESSELLATOR_EXECUTION_POLICIES)
     find_package(TBB CONFIG REQUIRED)
     target_link_libraries(tessellator-meshers TBB::tbb)
 endif()
+
+if(TESSELLATOR_ENABLE_OPENMP AND OpenMP_CXX_FOUND)
+    target_link_libraries(tessellator-meshers OpenMP::OpenMP_CXX)
+endif()

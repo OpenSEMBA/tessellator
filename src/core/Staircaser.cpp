@@ -1,6 +1,9 @@
 #include "Staircaser.h"
 
+#include <unordered_map>
+
 #include "utils/RedundancyCleaner.h"
+#include "utils/Parallel.h"
 
 #include <algorithm>
 #include <cmath>
@@ -36,15 +39,39 @@ Mesh Staircaser::getMesh()
         auto& meshGroup = mesh_.groups[g];
         meshGroup.elements.reserve(inputGroup.elements.size() * 2);
 
-        for (auto & element : inputGroup.elements) {
-            if (element.isNode()) {
-                this->processNodeAndAddToGroup(element, inputMesh_.coordinates, mesh_.coordinates, meshGroup);
+        // Elements are staircased independently. Each chunk of consecutive
+        // elements writes its own coordinates and elements, and the chunks
+        // are appended in order, which gives the same result as one loop.
+        const auto bounds = utils::parallel::chunkBounds(inputGroup.elements.size());
+        const std::size_t numberOfChunks = bounds.size() - 1;
+        std::vector<Relatives> chunkRelatives(numberOfChunks);
+        std::vector<Group> chunkGroups(numberOfChunks);
+
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (std::int64_t c = 0; c < static_cast<std::int64_t>(numberOfChunks); ++c) {
+            for (std::size_t e = bounds[c]; e < bounds[c + 1]; ++e) {
+                const Element& element = inputGroup.elements[e];
+                if (element.isNode()) {
+                    this->processNodeAndAddToGroup(element, inputMesh_.coordinates, chunkRelatives[c], chunkGroups[c]);
+                }
+                else if (element.isLine()) {
+                    this->processLineAndAddToGroup(element, inputMesh_.coordinates, chunkRelatives[c], chunkGroups[c]);
+                }
+                else if (element.isTriangle()) {
+                    this->processTriangleAndAddToGroup(element, inputMesh_.coordinates, chunkRelatives[c], chunkGroups[c]);
+                }
             }
-            else if (element.isLine()) {
-                this->processLineAndAddToGroup(element, inputMesh_.coordinates, mesh_.coordinates, meshGroup);
-            }
-            else if (element.isTriangle()) {
-                this->processTriangleAndAddToGroup(element, inputMesh_.coordinates, meshGroup);
+        }
+
+        for (std::size_t c = 0; c < numberOfChunks; ++c) {
+            const CoordinateId offset = mesh_.coordinates.size();
+            mesh_.coordinates.insert(mesh_.coordinates.end(),
+                chunkRelatives[c].begin(), chunkRelatives[c].end());
+            for (Element& element : chunkGroups[c].elements) {
+                for (CoordinateId& vertex : element.vertices) {
+                    vertex += offset;
+                }
+                meshGroup.elements.push_back(std::move(element));
             }
         }
     }
@@ -177,7 +204,7 @@ Mesh Staircaser::getSelectiveMesh(const std::set<Cell>& cellsToStructure, GapsFi
                     this->processLineAndAddToGroup(*e, inputMesh_.coordinates, mesh_.coordinates, meshGroup);
                 }
                 else if (e->isTriangle()) {
-                    this->processTriangleAndAddToGroup(*e, inputMesh_.coordinates, meshGroup);
+                    this->processTriangleAndAddToGroup(*e, inputMesh_.coordinates, mesh_.coordinates, meshGroup);
                 }
                 else if (e->isQuad()) {
                     // Cell-sized conformal quads may sit on fractional solver
@@ -215,7 +242,7 @@ Mesh Staircaser::getSelectiveMesh(const std::set<Cell>& cellsToStructure, GapsFi
                         }
                         for (const Element& triangle : triangles) {
                             this->processTriangleAndAddToGroup(
-                                triangle, inputMesh_.coordinates, meshGroup);
+                                triangle, inputMesh_.coordinates, mesh_.coordinates, meshGroup);
                         }
                     }
                 }
@@ -287,7 +314,91 @@ Mesh Staircaser::getSelectiveMesh(const std::set<Cell>& cellsToStructure, GapsFi
     return mesh_;
 }
 
+namespace {
+
+CoordinateIds rotatedToSmallest(CoordinateIds vertices)
+{
+    std::rotate(vertices.begin(), std::min_element(vertices.begin(), vertices.end()), vertices.end());
+    return vertices;
+}
+
+// The surfaces of a group indexed by vertex, kept up to date as triangles are
+// added, so that gap filling does not scan the whole mesh for every edge.
+class SurfaceAdjacency {
+public:
+    explicit SurfaceAdjacency(const Elements& elements)
+    {
+        for (ElementId e = 0; e < elements.size(); ++e) {
+            add(elements, e);
+        }
+    }
+
+    void add(const Elements& elements, ElementId e)
+    {
+        for (CoordinateId vertex : elements[e].vertices) {
+            auto& ids = elementsByVertex_[vertex];
+            if (ids.empty() || ids.back() != e) {
+                ids.push_back(e);
+            }
+        }
+        uniqueSurfaces_.insert(rotatedToSmallest(elements[e].vertices));
+    }
+
+    bool contains(const CoordinateIds& vertices) const
+    {
+        return uniqueSurfaces_.count(rotatedToSmallest(vertices)) != 0;
+    }
+
+    // The vertices next to the given one in the elements around it.
+    IdSet neighbors(const Elements& elements, CoordinateId vertex) const
+    {
+        IdSet result;
+        const auto found = elementsByVertex_.find(vertex);
+        if (found == elementsByVertex_.end()) {
+            return result;
+        }
+        for (ElementId e : found->second) {
+            const auto& vertices = elements[e].vertices;
+            const auto it = std::find(vertices.begin(), vertices.end(), vertex);
+            const auto pos = std::distance(vertices.begin(), it);
+            const auto n = vertices.size();
+            result.insert(vertices[(pos + n - 1) % n]);
+            result.insert(vertices[(pos + 1) % n]);
+        }
+        return result;
+    }
+
+    // The triangles with both vertices, in element order.
+    std::vector<ElementId> trianglesWithEdge(
+        const Elements& elements, CoordinateId first, CoordinateId second) const
+    {
+        std::vector<ElementId> result;
+        const auto found = elementsByVertex_.find(first);
+        if (found == elementsByVertex_.end()) {
+            return result;
+        }
+        for (ElementId e : found->second) {
+            const auto& vertices = elements[e].vertices;
+            if (vertices.size() == 3
+                && std::find(vertices.begin(), vertices.end(), second) != vertices.end()) {
+                result.push_back(e);
+            }
+        }
+        return result;
+    }
+
+private:
+    std::unordered_map<CoordinateId, std::vector<ElementId>> elementsByVertex_;
+    std::set<CoordinateIds> uniqueSurfaces_;
+};
+
+}
+
 void Staircaser::fillGaps(const RelativePairSet boundaryCoordinatePairs) {
+    if (fillerType_ == GapsFillingType::Insert) {
+        fillGapsByInserting(boundaryCoordinatePairs);
+        return;
+    }
     std::set<std::vector<ElementId>> uniqueElementsByVertices;
     for (const auto& element : mesh_.groups[0].elements) {
         uniqueElementsByVertices.insert(element.vertices);
@@ -417,6 +528,53 @@ void Staircaser::fillGaps(const RelativePairSet boundaryCoordinatePairs) {
             }
         } else {
             break;
+        }
+    }
+
+    RedundancyCleaner::removeDegenerateElements(mesh_);
+}
+
+void Staircaser::fillGapsByInserting(const RelativePairSet& boundaryCoordinatePairs) {
+    Elements& elements = mesh_.groups[0].elements;
+    SurfaceAdjacency adjacency(elements);
+    CoordinateMap coordinateMap = buildCoordinateMap(mesh_.coordinates);
+
+    // Edges without a triangle keep the orientation of the previous edge.
+    bool correctOrientation = true;
+    for (const auto& [coord1, coord2] : boundaryCoordinatePairs) {
+        const CoordinateId v1 = coordinateMap.at(coord1);
+        const CoordinateId v2 = coordinateMap.at(coord2);
+
+        const IdSet neighbors1 = adjacency.neighbors(elements, v1);
+        const IdSet neighbors2 = adjacency.neighbors(elements, v2);
+        IdSet commonNeighbors;
+        std::set_intersection(
+            neighbors1.begin(), neighbors1.end(), neighbors2.begin(), neighbors2.end(),
+            std::inserter(commonNeighbors, commonNeighbors.end()));
+
+        for (ElementId e : adjacency.trianglesWithEdge(elements, v1, v2)) {
+            const auto& verts = elements[e].vertices;
+            const auto idx1 = std::distance(verts.begin(), std::find(verts.begin(), verts.end(), v1));
+            const auto idx2 = std::distance(verts.begin(), std::find(verts.begin(), verts.end(), v2));
+            if (idx2 == (idx1 + 1) % 3) {
+                correctOrientation = true;
+            } else if (idx2 == (idx1 + 2) % 3) {
+                correctOrientation = false;
+            }
+        }
+
+        for (const CoordinateId neighborVertex : commonNeighbors) {
+            CoordinateIds vertices = { v1, v2, neighborVertex };
+            if (!correctOrientation) {
+                std::swap(vertices[1], vertices[2]);
+            }
+            if (adjacency.contains(vertices)) {
+                continue;
+            }
+            vertices = rotatedToSmallest(vertices);
+            std::swap(vertices[1], vertices[2]);
+            elements.push_back(Element(vertices, Element::Type::Surface));
+            adjacency.add(elements, elements.size() - 1);
         }
     }
 
@@ -638,7 +796,12 @@ void Staircaser::splitLinesWithNeighborTriangle(const size_t groupIndex, std::se
     }
 }
 
-void Staircaser::processTriangleAndAddToGroup(const Element& triangle, const Relatives& originalRelatives, Group& group){
+void Staircaser::processTriangleAndAddToGroup(
+    const Element& triangle,
+    const Relatives& originalRelatives,
+    Relatives& resultRelatives,
+    Group& group) const
+{
     Mesh auxiliarMesh;
     auxiliarMesh.groups = { Group() };
     Group& processedEdges = auxiliarMesh.groups[0];
@@ -677,9 +840,9 @@ void Staircaser::processTriangleAndAddToGroup(const Element& triangle, const Rel
             relativeIdsByCellSurface);
         }
 
-    RelativeId newRelativeId = this->mesh_.coordinates.size();
+    RelativeId newRelativeId = resultRelatives.size();
 
-    mesh_.coordinates.insert(mesh_.coordinates.end(), auxiliarMesh.coordinates.begin(), auxiliarMesh.coordinates.end());
+    resultRelatives.insert(resultRelatives.end(), auxiliarMesh.coordinates.begin(), auxiliarMesh.coordinates.end());
 
     std::vector<bool> surfacePresenceList = {false, false};
     std::vector<Surfel> cellSurfacePlanes;
@@ -791,7 +954,7 @@ void Staircaser::processTriangleAndAddToGroup(const Element& triangle, const Rel
 void Staircaser::filterSurfacesFromRelativeIds(
     const std::map<Surfel, IdSet>& idSetByCellSurface,
     std::map<Surfel, RelativeIds> & relativeIdsByCellSurface
-) {
+) const {
     for (const auto& entry : idSetByCellSurface) {
         if (entry.second.size() == 4) {
             relativeIdsByCellSurface[entry.first].assign(
@@ -800,7 +963,7 @@ void Staircaser::filterSurfacesFromRelativeIds(
     }
 }
 
-void Staircaser::addNewRelativeToGroupUsingBarycentre(const RelativeIds &triangleVertices, const Relatives &originalRelatives, Relatives &staircasedRelatives, Group &group)
+void Staircaser::addNewRelativeToGroupUsingBarycentre(const RelativeIds &triangleVertices, const Relatives &originalRelatives, Relatives &staircasedRelatives, Group &group) const
 {
     auto & firstTriangleVertex = originalRelatives[triangleVertices[0]];
     auto & secondTriangleVertex = originalRelatives[triangleVertices[1]];
@@ -859,12 +1022,12 @@ void Staircaser::addNewRelativeToGroupUsingBarycentre(const RelativeIds &triangl
     staircasedRelatives.push_back(newPoint);
 }
 
-void Staircaser::processLineAndAddToGroup(const Element& line, const Relatives& originalRelatives, Relatives& resultRelatives, Group& group) {
+void Staircaser::processLineAndAddToGroup(const Element& line, const Relatives& originalRelatives, Relatives& resultRelatives, Group& group) const {
     processLineAndAddToGroup(
         line.vertices[0], line.vertices[1], originalRelatives, resultRelatives, group);
 }
 
-void Staircaser::processLineAndAddToGroup(CoordinateId startVertex, CoordinateId endVertex, const Relatives& originalRelatives, Relatives& resultRelatives, Group& group) {
+void Staircaser::processLineAndAddToGroup(CoordinateId startVertex, CoordinateId endVertex, const Relatives& originalRelatives, Relatives& resultRelatives, Group& group) const {
     auto startRelative = originalRelatives[startVertex];
     auto endRelative = originalRelatives[endVertex];
 
@@ -892,7 +1055,7 @@ void Staircaser::processLineAndAddToGroup(CoordinateId startVertex, CoordinateId
     }
 }
 
-void Staircaser::processNodeAndAddToGroup(const Element& node, const Relatives& originalRelatives, Relatives& resultRelatives, Group& group) {
+void Staircaser::processNodeAndAddToGroup(const Element& node, const Relatives& originalRelatives, Relatives& resultRelatives, Group& group) const {
     auto relative = originalRelatives[node.vertices[0]];
 
     auto cell = calculateStaircasedCell(relative);
@@ -904,7 +1067,7 @@ void Staircaser::processNodeAndAddToGroup(const Element& node, const Relatives& 
     return;
 }
 
-std:: vector<Cell> Staircaser::calculateMiddleCellsBetweenTwoRelatives(Relative& startExtreme, Relative& endExtreme) {
+std:: vector<Cell> Staircaser::calculateMiddleCellsBetweenTwoRelatives(Relative& startExtreme, Relative& endExtreme) const {
     // TODO: Compare with integers as substitute for floating point numbers with three decimals.
 
     auto startCell = this->calculateStaircasedCell(startExtreme);
@@ -1033,7 +1196,7 @@ Cell Staircaser::calculateStaircasedCell(const Relative& relative) const
     return resultCell;
 }
 
-std::size_t Staircaser::calculateDifferenceBetweenCells(const Cell& firstCell, const Cell& secondCell) {
+std::size_t Staircaser::calculateDifferenceBetweenCells(const Cell& firstCell, const Cell& secondCell) const {
     short difference = 0;
 
     for (std::size_t axis = 0; axis < 3; ++axis) {
@@ -1045,7 +1208,7 @@ std::size_t Staircaser::calculateDifferenceBetweenCells(const Cell& firstCell, c
 
 }
 
-std::vector<Axis> Staircaser::calculateDifferentAxesBetweenCells(const Cell& firstCell, const Cell& secondCell) {
+std::vector<Axis> Staircaser::calculateDifferentAxesBetweenCells(const Cell& firstCell, const Cell& secondCell) const {
     std::vector<Axis> differentAxes;
     differentAxes.reserve(3);
 
@@ -1057,7 +1220,7 @@ std::vector<Axis> Staircaser::calculateDifferentAxesBetweenCells(const Cell& fir
     return differentAxes;
 }
 
-std::vector<Axis> Staircaser::calculateEqualAxesBetweenCells(const Cell& firstCell, const Cell& secondCell) {
+std::vector<Axis> Staircaser::calculateEqualAxesBetweenCells(const Cell& firstCell, const Cell& secondCell) const {
     std::vector<Axis> equalAxes;
     equalAxes.reserve(3);
 
@@ -1069,7 +1232,7 @@ std::vector<Axis> Staircaser::calculateEqualAxesBetweenCells(const Cell& firstCe
     return equalAxes;
 }
 
-void Staircaser::calculateRelativeIdSetByCellSurface(const Relatives& relatives, std::map<Surfel, IdSet>& relativesByCellSurface) {
+void Staircaser::calculateRelativeIdSetByCellSurface(const Relatives& relatives, std::map<Surfel, IdSet>& relativesByCellSurface) const {
     Cell minCell({
         std::numeric_limits<CellDir>::max(),
         std::numeric_limits<CellDir>::max(),
