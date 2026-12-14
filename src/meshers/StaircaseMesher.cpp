@@ -204,6 +204,21 @@ StaircaseMesher::StaircaseMesher(const Mesh& inputMesh, StaircaseMesherOptions o
         volumeMesh_ = VolumeFiller(volumeMesh_, opts_.splitHexahedra).getMesh();
         addTiming("volumeFiller", "Filling volume shell with hexahedra.", elapsedSeconds(phaseStart), 0);
         logNumberOfHexahedra(countMeshElementsIf(volumeMesh_, isHexahedron));
+
+        // Splitting asks for one hexahedron per cell, which is the opposite of compressing.
+        if (opts_.compress && !opts_.splitHexahedra) {
+            phaseStart = PhaseClock::now();
+            const std::size_t beforeHexahedra = countMeshElementsIf(volumeMesh_, isHexahedron);
+            // Compression only reconnects existing vertices, and grid vertices
+            // convert to relative coordinates and back without any change.
+            convertToRelativeCoordinates(volumeMesh_);
+            const std::size_t merged = Compressor::compressVolumesInMesh(volumeMesh_);
+            convertToAbsoluteCoordinates(volumeMesh_);
+            addTiming("compressVolumes", "Compressing volumes.", elapsedSeconds(phaseStart), 0);
+            log("Compressed " + std::to_string(beforeHexahedra) +
+                " -> " + std::to_string(countMeshElementsIf(volumeMesh_, isHexahedron)) +
+                " hexahedra (merged " + std::to_string(merged) + " volumes)", 1);
+        }
     }
 
     phaseStart = PhaseClock::now();

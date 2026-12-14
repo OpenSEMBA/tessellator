@@ -210,6 +210,91 @@ TEST_F(SnapperTest, rejectsSnapsThatInvertIncidentTriangles)
         std::set<Cell>({Cell({0, 0, 0})}));
 }
 
+TEST_F(SnapperTest, smoothContourArcInsideACellCollapsesOntoItsChord)
+{
+    // Regression test for issue #128. This is the cell where a circular hole
+    // of radius 2.15 cells, centred at (2, -1), cuts a plate corner. The arc
+    // enters the cell face through the bottom edge at x = 0.097 and leaves
+    // through the right edge at y = 0.903, both next to a grid corner, and its
+    // seven vertices in between lie strictly inside the face, far from every
+    // snap point. They must not be spread over the cell edges one by one,
+    // which would leave several vertices on the same edge: the arc collapses
+    // onto the chord between the snapped entry and exit points.
+    // The grid has two cells per axis so that the arc exits on an interior
+    // grid line, as it does when the mesher slices on its enlarged grid.
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(0.5);
+    mesh.coordinates = {
+        Relative({0.0,        1.0,        0.0}),  // 0: plate corners
+        Relative({0.0,        0.0,        0.0}),  // 1
+        Relative({1.0,        1.0,        0.0}),  // 2
+        Relative({0.09671337, 0.0,        0.0}),  // 3: arc entry, bottom edge
+        Relative({0.13804538, 0.07500000, 0.0}),  // 4..10: arc inside the face
+        Relative({0.23882310, 0.23318934, 0.0}),
+        Relative({0.35300445, 0.38199336, 0.0}),
+        Relative({0.47972042, 0.52027958, 0.0}),
+        Relative({0.61800664, 0.64699555, 0.0}),
+        Relative({0.76681066, 0.76117690, 0.0}),
+        Relative({0.92500000, 0.86195462, 0.0}),
+        Relative({1.0,        0.90328663, 0.0}),  // 11: arc exit, right edge
+    };
+    mesh.groups = { Group("plate", {
+        Element({0, 1, 3}),
+        Element({0, 3, 4}),
+        Element({0, 4, 5}),
+        Element({0, 5, 6}),
+        Element({0, 6, 7}),
+        Element({0, 7, 8}),
+        Element({0, 8, 9}),
+        Element({0, 9, 10}),
+        Element({0, 10, 11}),
+        Element({0, 11, 2}),
+    }) };
+
+    struct Case {
+        double forbiddenLength;
+        // Snapped arc entry and exit: grid corners when the snap points
+        // reach them, otherwise the edge points closest to the arc.
+        Coordinate entry;
+        Coordinate exit;
+        std::size_t numberOfTriangles;
+    };
+    const std::vector<Case> cases = {
+        { 0.0, Coordinate({0.0, 0.0, 0.0}), Coordinate({1.0, 1.0, 0.0}), 1 },
+        { 0.1, Coordinate({0.1, 0.0, 0.0}), Coordinate({1.0, 0.9, 0.0}), 3 },
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE("forbiddenLength=" + std::to_string(c.forbiddenLength));
+        SnapperOptions options;
+        options.edgePoints = 2;
+        options.forbiddenLength = c.forbiddenLength;
+
+        const Snapper snapper(mesh, options);
+        const Mesh result = snapper.getMesh();
+
+        ASSERT_EQ(result.groups.size(), 1);
+        EXPECT_EQ(result.groups[0].elements.size(), c.numberOfTriangles);
+        EXPECT_TRUE(snapper.getCellsToStaircase().empty());
+        EXPECT_FALSE(hasInvalidSurfaceAdjacency(result));
+
+        // Only the corners of the plate and the snapped entry and exit are
+        // left. The Collapser rounds coordinates to four decimals.
+        const std::vector<Coordinate> expected = {
+            Coordinate({0.0, 1.0, 0.0}), Coordinate({0.0, 0.0, 0.0}),
+            Coordinate({1.0, 1.0, 0.0}), c.entry, c.exit };
+        for (const Coordinate& vertex : result.coordinates) {
+            EXPECT_TRUE(std::any_of(
+                expected.begin(), expected.end(), [&](const Coordinate& e) {
+                    return (vertex - e).norm() < 2e-4;
+                })) << "unexpected vertex " << vertex.str();
+        }
+        for (const Element& element : result.groups[0].elements) {
+            EXPECT_GT(Geometry::normal(Geometry::asTriV(
+                element, result.coordinates))[Z], 0.0);
+        }
+    }
+}
+
 TEST_F(SnapperTest, acceptsForbiddenLengthBoundaryValues)
 {
     for (const double forbiddenLength : {0.0, 0.5}) {
