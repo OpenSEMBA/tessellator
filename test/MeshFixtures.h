@@ -3,8 +3,29 @@
 #include "utils/GridTools.h"
 #include "utils/MeshTools.h"
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 namespace meshlib {
 namespace meshFixtures {
+
+// Runs the function with the given number of OpenMP threads, if available.
+template <typename Function>
+auto withNumberOfThreads(int threads, Function&& function)
+{
+#ifdef _OPENMP
+    const int previous = omp_get_max_threads();
+    omp_set_num_threads(threads);
+    auto result = function();
+    omp_set_num_threads(previous);
+    return result;
+#else
+    (void)threads;
+    return function();
+#endif
+}
+
 
 static Grid buildUnitLengthGrid(double stepSize)
 {
