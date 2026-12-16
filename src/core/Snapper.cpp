@@ -301,8 +301,9 @@ std::vector<Snapper::EndSegments> Snapper::findVolumeEndSegments(
     // disagree and the surface restriction is kept.
     struct SideVotes
     {
-        bool inside[3][2]{};
-        bool outside[3][2]{};
+        // Every entry starts as false; only true votes are set below.
+        bool inside[3][2] = {{false, false}, {false, false}, {false, false}};
+        bool outside[3][2] = {{false, false}, {false, false}, {false, false}};
     };
     std::vector<SideVotes> votes(mesh_.coordinates.size());
     for (GroupId groupId = 0; groupId < mesh_.groups.size(); ++groupId) {
