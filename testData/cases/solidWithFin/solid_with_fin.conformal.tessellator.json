@@ -1,0 +1,16 @@
+{
+    "_version": "0.1",
+    "_format": "Tessellator Data File in JSON format",
+    "grid": {
+        "numberOfCells": [50, 35, 40],
+        "boundingBox": [[150.0, 0.0, 0.0], [200.0, 35.0, 40.0]]
+    },
+    "mesher": {
+        "type": "conformal",
+        "options": {"compress": false}
+    },
+    "objects": [
+        {"filename": "solid_with_fin.vtu", "group": "solid_with_fin", "volume": true}
+    ],
+    "output": {"singleFile": true}
+}

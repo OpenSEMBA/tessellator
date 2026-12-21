@@ -189,11 +189,111 @@ TEST(VolumeShellExtractorTest, rejectsMixedTrianglesAndTetrahedrons)
 
 TEST(VolumeShellExtractorTest, rejectsNonManifoldEdge)
 {
+    // Two closed tetrahedron shells sharing the edge 0-1.
+    Mesh input = buildTetSurfaceMesh(1.0);
+    input.coordinates.push_back(Coordinate({0.0, -1.0, 0.0}));
+    input.coordinates.push_back(Coordinate({0.0, 0.0, -1.0}));
+    input.groups[0].elements.push_back(Element({0, 1, 4}));
+    input.groups[0].elements.push_back(Element({1, 4, 5}));
+    input.groups[0].elements.push_back(Element({4, 5, 0}));
+    input.groups[0].elements.push_back(Element({5, 0, 1}));
+
+    EXPECT_THROW(VolumeShellExtractor{input}, std::runtime_error);
+}
+
+TEST(VolumeShellExtractorTest, separatesFinFromClosedShell)
+{
+    // A fin attached to one edge of a closed shell makes that edge be
+    // shared by three faces and leaves the fin border free.
     Mesh input = buildTetSurfaceMesh(1.0);
     input.coordinates.push_back(Coordinate({0.0, -1.0, 0.0}));
     input.groups[0].elements.push_back(Element({0, 1, 4}));
 
-    EXPECT_THROW(VolumeShellExtractor{input}, std::runtime_error);
+    const VolumeShellExtractor extractor(input);
+    const Mesh shell = extractor.getMesh();
+    const Mesh open = extractor.getOpenSurfaceMesh();
+
+    EXPECT_EQ(4, shell.countElems());
+    EXPECT_TRUE(isAClosedTopology(shell.groups[0].elements));
+    EXPECT_GT(signedVolume6(shell, shell.groups[0]), 0.0);
+    ASSERT_EQ(1, open.groups.size());
+    ASSERT_EQ(1, open.groups[0].elements.size());
+    EXPECT_EQ(3, open.coordinates.size());
+}
+
+TEST(VolumeShellExtractorTest, separatesChainedFinFaces)
+{
+    // Face {0, 1, 4} has no free edge until the two outer fin faces sharing
+    // its edges 1-4 and 4-0 are removed.
+    Mesh input = buildTetSurfaceMesh(1.0);
+    input.coordinates.push_back(Coordinate({0.0, -1.0, 0.0}));
+    input.coordinates.push_back(Coordinate({1.0, -1.0, 0.0}));
+    input.coordinates.push_back(Coordinate({-1.0, -1.0, 0.0}));
+    input.groups[0].elements.push_back(Element({0, 1, 4}));
+    input.groups[0].elements.push_back(Element({1, 5, 4}));
+    input.groups[0].elements.push_back(Element({4, 6, 0}));
+
+    const VolumeShellExtractor extractor(input);
+
+    EXPECT_EQ(4, extractor.getMesh().countElems());
+    EXPECT_TRUE(isAClosedTopology(extractor.getMesh().groups[0].elements));
+    EXPECT_EQ(3, extractor.getOpenSurfaceMesh().countElems());
+}
+
+TEST(VolumeShellExtractorTest, separatesDetachedOpenSurface)
+{
+    Mesh input = buildTetSurfaceMesh(1.0);
+    input.coordinates.insert(input.coordinates.end(), {
+        Coordinate({3.0, 0.0, 0.0}),
+        Coordinate({4.0, 0.0, 0.0}),
+        Coordinate({3.0, 1.0, 0.0})});
+    input.groups[0].elements.push_back(Element({4, 5, 6}));
+
+    const VolumeShellExtractor extractor(input);
+
+    EXPECT_EQ(4, extractor.getMesh().countElems());
+    EXPECT_TRUE(isAClosedTopology(extractor.getMesh().groups[0].elements));
+    EXPECT_EQ(1, extractor.getOpenSurfaceMesh().countElems());
+}
+
+TEST(VolumeShellExtractorTest, keepsOpenQuadsUntriangulated)
+{
+    Mesh input = buildQuadCubeShell();
+    input.coordinates.push_back(Coordinate({2.0, 0.0, 1.0}));
+    input.coordinates.push_back(Coordinate({2.0, 1.0, 1.0}));
+    input.groups[0].elements.push_back(
+        Element({5, 8, 9, 6}, Element::Type::Surface));
+
+    const VolumeShellExtractor extractor(input);
+    const Mesh open = extractor.getOpenSurfaceMesh();
+
+    EXPECT_EQ(12, extractor.getMesh().countElems());
+    EXPECT_TRUE(isAClosedTopology(extractor.getMesh().groups[0].elements));
+    ASSERT_EQ(1, open.countElems());
+    EXPECT_TRUE(open.groups[0].elements[0].isQuad());
+}
+
+TEST(VolumeShellExtractorTest, closedInputsHaveNoOpenSurfaces)
+{
+    EXPECT_TRUE(VolumeShellExtractor(buildTetMesh(1.0))
+        .getOpenSurfaceMesh().emptyOfElements());
+    EXPECT_TRUE(VolumeShellExtractor(buildQuadCubeShell())
+        .getOpenSurfaceMesh().emptyOfElements());
+}
+
+TEST(VolumeShellExtractorTest, errorMessageNamesTheGroup)
+{
+    Mesh input = buildOpenTetrahedronShell();
+    input.groups[0].name = "solid_with_fin";
+
+    try {
+        VolumeShellExtractor{input};
+        FAIL() << "An open shell must be rejected.";
+    } catch (const std::runtime_error& error) {
+        EXPECT_EQ(
+            std::string("Invalid volume group 0 (solid_with_fin): its surface is open."),
+            error.what());
+    }
 }
 
 TEST(VolumeShellExtractorTest, rejectsTetrahedronsTouchingOnlyAtOneVertex)
