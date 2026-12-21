@@ -345,6 +345,52 @@ std::vector<Elements> splitAtNonManifoldEdges(const Elements& surfaceFaces)
     return result;
 }
 
+std::string describeGroup(const Mesh& mesh, GroupId groupId)
+{
+    std::stringstream description;
+    description << groupId;
+    if (!mesh.groups[groupId].name.empty()) {
+        description << " (" << mesh.groups[groupId].name << ")";
+    }
+    return description.str();
+}
+
+// Open faces of volume groups (fins, detached sheets) are meshed as
+// temporary surface groups appended after the input groups, so that the
+// snapper and the volume checks only see the closed shells. Returns the
+// volume group owning each appended group.
+std::vector<GroupId> appendOpenSurfaceGroups(Mesh& mesh, const Mesh& openSurfaces)
+{
+    std::vector<GroupId> owners;
+    const CoordinateId coordinateOffset = mesh.coordinates.size();
+    for (GroupId groupId = 0; groupId < openSurfaces.groups.size(); ++groupId) {
+        const Group& open = openSurfaces.groups[groupId];
+        if (open.elements.empty()) {
+            continue;
+        }
+        Group group{mesh.groups[groupId].name, {}};
+        mergeGroup(group, open, coordinateOffset);
+        mesh.groups.push_back(std::move(group));
+        owners.push_back(groupId);
+    }
+    if (!owners.empty()) {
+        mesh.coordinates.insert(mesh.coordinates.end(),
+            openSurfaces.coordinates.begin(), openSurfaces.coordinates.end());
+    }
+    return owners;
+}
+
+void foldOpenSurfaceGroups(Mesh& mesh, const std::vector<GroupId>& owners)
+{
+    const std::size_t firstAppended = mesh.groups.size() - owners.size();
+    for (std::size_t i = 0; i < owners.size(); ++i) {
+        const Elements& open = mesh.groups[firstAppended + i].elements;
+        Elements& owner = mesh.groups[owners[i]].elements;
+        owner.insert(owner.end(), open.begin(), open.end());
+    }
+    mesh.groups.resize(firstAppended);
+}
+
 void validateConformalVolumeComponents(
     const Mesh& mesh,
     const std::set<GroupId>& volumeGroups)
@@ -372,7 +418,8 @@ void validateConformalVolumeComponents(
             surfaceFaces = closedSurfaceCore(surfaceFaces);
             if (surfaceFaces.empty()) {
                 std::stringstream message;
-                message << "Invalid conformal volume group " << groupId
+                message << "Invalid conformal volume group "
+                    << describeGroup(mesh, groupId)
                     << " component " << componentId
                     << ": a three-dimensional component has no closed surface region.";
                 throw std::runtime_error(message.str());
@@ -404,7 +451,8 @@ void validateConformalVolumeComponents(
             }
             if (!foundClosedRegion) {
                 std::stringstream message;
-                message << "Invalid conformal volume group " << groupId
+                message << "Invalid conformal volume group "
+                    << describeGroup(mesh, groupId)
                     << " component " << componentId
                     << ": a three-dimensional component has no closed volume region.";
                 throw std::runtime_error(message.str());
@@ -861,10 +909,16 @@ Mesh ConformalMesher::mesh() const
     
     auto res = buildSurfaceMesh(inputMesh_, opts_.volumeGroups);
     auto volumes = buildVolumeMesh(inputMesh_, opts_.volumeGroups);
+    Mesh openSurfaces;
     if (!volumes.emptyOfElements()) {
-        volumes = VolumeShellExtractor(volumes).getMesh();
+        const VolumeShellExtractor extractor(volumes);
+        volumes = extractor.getMesh();
+        openSurfaces = extractor.getOpenSurfaceMesh();
+        logOpenSurfacesInVolumeGroups(openSurfaces);
     }
     mergeMesh(res, volumes);
+    const std::vector<GroupId> openSurfaceOwners =
+        appendOpenSurfaceGroups(res, openSurfaces);
     RedundancyCleaner::cleanCoords(res);
 
     if (res.countElems() == 0) {
@@ -972,7 +1026,7 @@ Mesh ConformalMesher::mesh() const
     utils::meshTools::convertToAbsoluteCoordinates(res);
 
     validateConformalVolumeComponents(res, opts_.volumeGroups);
-
+    foldOpenSurfaceGroups(res, openSurfaceOwners);
 
     return res;
 }

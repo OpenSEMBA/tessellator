@@ -187,17 +187,28 @@ StaircaseMesher::StaircaseMesher(const Mesh& inputMesh, StaircaseMesherOptions o
     surfaceMesh_ = MesherBase::buildSurfaceMesh(inputMesh, opts_.volumeGroups);
     addTiming("buildSurfaceMesh", "Preparing surfaces.", elapsedSeconds(phaseStart), 0);
 
-    process(surfaceMesh_, opts_.compress, "surface");
-
     phaseStart = PhaseClock::now();
     volumeMesh_ = MesherBase::buildVolumeMesh(inputMesh, opts_.volumeGroups);
     addTiming("buildVolumeMesh", "Preparing volumes.", elapsedSeconds(phaseStart), 0);
 
     if (!volumeMesh_.emptyOfElements()) {
         phaseStart = PhaseClock::now();
-        volumeMesh_ = VolumeShellExtractor(volumeMesh_).getMesh();
+        const VolumeShellExtractor extractor(volumeMesh_);
+        volumeMesh_ = extractor.getMesh();
+        // Open faces attached to or lying beside a volume are meshed as
+        // surfaces of the same group.
+        const Mesh openSurfaces = extractor.getOpenSurfaceMesh();
+        if (!openSurfaces.emptyOfElements()) {
+            logOpenSurfacesInVolumeGroups(openSurfaces);
+            mergeMesh(surfaceMesh_, openSurfaces);
+            RedundancyCleaner::cleanCoords(surfaceMesh_);
+        }
         addTiming("volumeShellExtractor", "Extracting volume shell.", elapsedSeconds(phaseStart), 0);
+    }
 
+    process(surfaceMesh_, opts_.compress, "surface");
+
+    if (!volumeMesh_.emptyOfElements()) {
         process(volumeMesh_, false, "volumeShell");
 
         phaseStart = PhaseClock::now();
