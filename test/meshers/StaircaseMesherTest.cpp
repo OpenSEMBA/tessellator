@@ -618,6 +618,30 @@ TEST_F(StaircaseMesherTest, mesh_surface_volume_with_fin_meshes_fin_as_surface){
     }
 }
 
+TEST_F(StaircaseMesherTest, mesh_surface_volume_with_quad_fin_meshes_fin_as_surface){
+
+    Mesh m = buildCubeSurfaceMeshWithQuadFin(0.5);
+    meshlib::meshers::StaircaseMesherOptions opts;
+    opts.volumeGroups.insert(0);
+    opts.compress = false;
+
+    Mesh staircasedMesh;
+    ASSERT_NO_THROW(staircasedMesh = StaircaseMesher(m, opts).mesh());
+
+    ASSERT_EQ(1, staircasedMesh.groups.size());
+    EXPECT_EQ(4, countMeshElementsIf(staircasedMesh, isHexahedron));
+    bool hasFin = false;
+    for (const Element& element : staircasedMesh.groups[0].elements) {
+        if (!element.isQuad()) {
+            continue;
+        }
+        for (CoordinateId vertex : element.vertices) {
+            hasFin |= staircasedMesh.coordinates[vertex][X] > 1.0 + 1e-6;
+        }
+    }
+    EXPECT_TRUE(hasFin);
+}
+
 TEST_F(StaircaseMesherTest, mesh_surface_volume_without_closed_part_is_rejected){
 
     Mesh m = buildTetSurfaceMesh(0.5);

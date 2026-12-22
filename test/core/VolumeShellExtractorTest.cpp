@@ -256,7 +256,7 @@ TEST(VolumeShellExtractorTest, separatesDetachedOpenSurface)
     EXPECT_EQ(1, extractor.getOpenSurfaceMesh().countElems());
 }
 
-TEST(VolumeShellExtractorTest, keepsOpenQuadsUntriangulated)
+TEST(VolumeShellExtractorTest, triangulatesOpenQuads)
 {
     Mesh input = buildQuadCubeShell();
     input.coordinates.push_back(Coordinate({2.0, 0.0, 1.0}));
@@ -269,8 +269,9 @@ TEST(VolumeShellExtractorTest, keepsOpenQuadsUntriangulated)
 
     EXPECT_EQ(12, extractor.getMesh().countElems());
     EXPECT_TRUE(isAClosedTopology(extractor.getMesh().groups[0].elements));
-    ASSERT_EQ(1, open.countElems());
-    EXPECT_TRUE(open.groups[0].elements[0].isQuad());
+    EXPECT_EQ(2, open.countElems());
+    EXPECT_EQ(2, countMeshElementsIf(open, isTriangle));
+    EXPECT_EQ(4, open.coordinates.size());
 }
 
 TEST(VolumeShellExtractorTest, closedInputsHaveNoOpenSurfaces)

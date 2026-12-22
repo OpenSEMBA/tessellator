@@ -882,6 +882,16 @@ static Mesh buildCubeSurfaceMeshWithFin(double stepSize)
     return mesh;
 }
 
+static Mesh buildCubeSurfaceMeshWithQuadFin(double stepSize)
+{
+    // Same shape as buildCubeSurfaceMeshWithFin, with the fin as one quad.
+    Mesh mesh = buildCubeSurfaceMeshWithFin(stepSize);
+    auto& elements = mesh.groups[0].elements;
+    elements.resize(elements.size() - 2);
+    elements.push_back(Element({ 4, 8, 9, 3 }, Element::Type::Surface));
+    return mesh;
+}
+
 static Mesh buildCubeVolumeMesh(double stepSize)
 {
     const double boxMin = -1.0;

@@ -850,6 +850,30 @@ TEST_F(ConformalMesherTest, meshesFinOfMarkedVolumeAsSurfaceOfTheSameGroup)
     EXPECT_TRUE(hasFin);
 }
 
+TEST_F(ConformalMesherTest, meshesQuadFinOfMarkedVolumeAsSurfaceOfTheSameGroup)
+{
+    Mesh input = buildCubeSurfaceMeshWithQuadFin(0.5);
+    ConformalMesherOptions options;
+    options.volumeGroups = {0};
+    options.snapperOptions.edgePoints = 4;
+    options.snapperOptions.forbiddenLength = 0.25;
+
+    Mesh result;
+    ASSERT_NO_THROW(result = ConformalMesher(input, options).mesh());
+
+    ASSERT_EQ(1, result.groups.size());
+    bool hasFin = false;
+    for (const Element& element : result.groups[0].elements) {
+        if (!element.isTriangle() && !element.isQuad()) {
+            continue;
+        }
+        for (CoordinateId vertex : element.vertices) {
+            hasFin |= result.coordinates[vertex][X] > 1.0 + 1e-6;
+        }
+    }
+    EXPECT_TRUE(hasFin);
+}
+
 TEST_F(ConformalMesherTest, meshWithFinIsTheSameForAnyNumberOfThreads)
 {
     const Mesh input = buildCubeSurfaceMeshWithFin(0.5);
