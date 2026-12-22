@@ -187,23 +187,49 @@ StaircaseMesher::StaircaseMesher(const Mesh& inputMesh, StaircaseMesherOptions o
     surfaceMesh_ = MesherBase::buildSurfaceMesh(inputMesh, opts_.volumeGroups);
     addTiming("buildSurfaceMesh", "Preparing surfaces.", elapsedSeconds(phaseStart), 0);
 
-    process(surfaceMesh_, opts_.compress, "surface");
-
     phaseStart = PhaseClock::now();
     volumeMesh_ = MesherBase::buildVolumeMesh(inputMesh, opts_.volumeGroups);
     addTiming("buildVolumeMesh", "Preparing volumes.", elapsedSeconds(phaseStart), 0);
 
     if (!volumeMesh_.emptyOfElements()) {
         phaseStart = PhaseClock::now();
-        volumeMesh_ = VolumeShellExtractor(volumeMesh_).getMesh();
+        const VolumeShellExtractor extractor(volumeMesh_);
+        volumeMesh_ = extractor.getMesh();
+        // Open faces attached to or lying beside a volume are meshed as
+        // surfaces of the same group.
+        const Mesh openSurfaces = extractor.getOpenSurfaceMesh();
+        if (!openSurfaces.emptyOfElements()) {
+            logOpenSurfacesInVolumeGroups(openSurfaces);
+            mergeMesh(surfaceMesh_, openSurfaces);
+            RedundancyCleaner::cleanCoords(surfaceMesh_);
+        }
         addTiming("volumeShellExtractor", "Extracting volume shell.", elapsedSeconds(phaseStart), 0);
+    }
 
+    process(surfaceMesh_, opts_.compress, "surface");
+
+    if (!volumeMesh_.emptyOfElements()) {
         process(volumeMesh_, false, "volumeShell");
 
         phaseStart = PhaseClock::now();
         volumeMesh_ = VolumeFiller(volumeMesh_, opts_.splitHexahedra).getMesh();
         addTiming("volumeFiller", "Filling volume shell with hexahedra.", elapsedSeconds(phaseStart), 0);
         logNumberOfHexahedra(countMeshElementsIf(volumeMesh_, isHexahedron));
+
+        // Splitting asks for one hexahedron per cell, which is the opposite of compressing.
+        if (opts_.compress && !opts_.splitHexahedra) {
+            phaseStart = PhaseClock::now();
+            const std::size_t beforeHexahedra = countMeshElementsIf(volumeMesh_, isHexahedron);
+            // Compression only reconnects existing vertices, and grid vertices
+            // convert to relative coordinates and back without any change.
+            convertToRelativeCoordinates(volumeMesh_);
+            const std::size_t merged = Compressor::compressVolumesInMesh(volumeMesh_);
+            convertToAbsoluteCoordinates(volumeMesh_);
+            addTiming("compressVolumes", "Compressing volumes.", elapsedSeconds(phaseStart), 0);
+            log("Compressed " + std::to_string(beforeHexahedra) +
+                " -> " + std::to_string(countMeshElementsIf(volumeMesh_, isHexahedron)) +
+                " hexahedra (merged " + std::to_string(merged) + " volumes)", 1);
+        }
     }
 
     phaseStart = PhaseClock::now();

@@ -10,8 +10,10 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <map>
 #include <set>
 #include <utility>
+#include <vector>
 
 #if APP_LOADED
     #include "app/vtkIO.h"
@@ -22,6 +24,18 @@ using namespace meshFixtures;
 using namespace utils::meshTools;
 
 namespace {
+
+bool groupHasVertexWithX(const Mesh& mesh, double x)
+{
+    for (const Element& element : mesh.groups[0].elements) {
+        for (CoordinateId vertex : element.vertices) {
+            if (std::abs(mesh.coordinates[vertex][X] - x) < 1e-6) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 bool hasMixedSurfaceAndLowerDimensionalElements(const Mesh& mesh)
 {
@@ -114,6 +128,109 @@ bool hasSymmetricHoleCornerCoordinates(const Mesh& mesh)
             100 * coordinateScale - original.second);
         if (coordinates.count(mirrored) == 0) {
             return false;
+        }
+    }
+    return true;
+}
+
+// Corners of the outline of a hole in a plate that lies in the z = 0 plane:
+// the vertices where the boundary of the surface, leaving out the border of
+// the plate, changes direction.
+std::vector<Coordinate> holeOutlineCorners(const Mesh& mesh, double plateSide)
+{
+    using Point = std::pair<long long, long long>;
+    constexpr double scale = 1e4;
+    const auto toPoint = [&](const Coordinate& coordinate) {
+        return Point{ std::llround(coordinate[X] * scale),
+                      std::llround(coordinate[Y] * scale) };
+    };
+    const auto isOnPlateBorder = [&](const Point& first, const Point& second) {
+        for (const long long border : { 0LL, std::llround(plateSide * scale) }) {
+            if ((first.first == border && second.first == border)
+                || (first.second == border && second.second == border)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    std::map<std::pair<Point, Point>, int> uses;
+    for (const Group& group : mesh.groups) {
+        for (const Element& element : group.elements) {
+            if (!element.isTriangle() && !element.isQuad()) {
+                continue;
+            }
+            const std::size_t size = element.vertices.size();
+            for (std::size_t k = 0; k < size; ++k) {
+                const Point first = toPoint(mesh.coordinates[element.vertices[k]]);
+                const Point second = toPoint(
+                    mesh.coordinates[element.vertices[(k + 1) % size]]);
+                if (first != second) {
+                    ++uses[first < second ? std::make_pair(first, second)
+                                          : std::make_pair(second, first)];
+                }
+            }
+        }
+    }
+
+    std::map<Point, std::vector<Point>> neighbours;
+    for (const auto& [edge, count] : uses) {
+        if (count == 1 && !isOnPlateBorder(edge.first, edge.second)) {
+            neighbours[edge.first].push_back(edge.second);
+            neighbours[edge.second].push_back(edge.first);
+        }
+    }
+
+    std::vector<Coordinate> corners;
+    for (const auto& [vertex, adjacent] : neighbours) {
+        bool isCorner = adjacent.size() != 2;
+        if (!isCorner) {
+            const double inX = double(vertex.first - adjacent[0].first);
+            const double inY = double(vertex.second - adjacent[0].second);
+            const double outX = double(adjacent[1].first - vertex.first);
+            const double outY = double(adjacent[1].second - vertex.second);
+            isCorner = std::abs(inX * outY - inY * outX)
+                > 1e-4 * std::hypot(inX, inY) * std::hypot(outX, outY);
+        }
+        if (isCorner) {
+            corners.push_back(Coordinate(
+                { double(vertex.first) / scale, double(vertex.second) / scale, 0.0 }));
+        }
+    }
+    return corners;
+}
+
+// True if the points are invariant under the eight symmetries of a square
+// plate with the given side.
+bool isInvariantUnderPlateSymmetries(
+    const std::vector<Coordinate>& points, double plateSide)
+{
+    constexpr double tolerance = 1e-3;
+    for (int swapAxes = 0; swapAxes < 2; ++swapAxes) {
+        for (int flipX = 0; flipX < 2; ++flipX) {
+            for (int flipY = 0; flipY < 2; ++flipY) {
+                for (const Coordinate& point : points) {
+                    double x = point[X];
+                    double y = point[Y];
+                    if (swapAxes) {
+                        std::swap(x, y);
+                    }
+                    if (flipX) {
+                        x = plateSide - x;
+                    }
+                    if (flipY) {
+                        y = plateSide - y;
+                    }
+                    const bool found = std::any_of(
+                        points.begin(), points.end(), [&](const Coordinate& other) {
+                            return std::abs(other[X] - x) < tolerance
+                                && std::abs(other[Y] - y) < tolerance;
+                        });
+                    if (!found) {
+                        return false;
+                    }
+                }
+            }
         }
     }
     return true;
@@ -865,6 +982,101 @@ TEST_F(ConformalMesherTest, rejectsOpenMarkedVolume)
         std::runtime_error);
 }
 
+TEST_F(ConformalMesherTest, meshesFinOfMarkedVolumeAsSurfaceOfTheSameGroup)
+{
+    Mesh input = buildCubeSurfaceMeshWithFin(0.5);
+    ConformalMesherOptions options;
+    options.volumeGroups = {0};
+    options.snapperOptions.edgePoints = 4;
+    options.snapperOptions.forbiddenLength = 0.25;
+
+    Mesh result;
+    ASSERT_NO_THROW(result = ConformalMesher(input, options).mesh());
+
+    ASSERT_EQ(1, result.groups.size());
+    bool hasFin = false;
+    for (const Element& element : result.groups[0].elements) {
+        for (CoordinateId vertex : element.vertices) {
+            hasFin |= result.coordinates[vertex][X] > 1.0 + 1e-6;
+        }
+    }
+    EXPECT_TRUE(hasFin);
+}
+
+TEST_F(ConformalMesherTest, meshesQuadFinOfMarkedVolumeAsSurfaceOfTheSameGroup)
+{
+    Mesh input = buildCubeSurfaceMeshWithQuadFin(0.5);
+    ConformalMesherOptions options;
+    options.volumeGroups = {0};
+    options.snapperOptions.edgePoints = 4;
+    options.snapperOptions.forbiddenLength = 0.25;
+
+    Mesh result;
+    ASSERT_NO_THROW(result = ConformalMesher(input, options).mesh());
+
+    ASSERT_EQ(1, result.groups.size());
+    bool hasFin = false;
+    for (const Element& element : result.groups[0].elements) {
+        if (!element.isTriangle() && !element.isQuad()) {
+            continue;
+        }
+        for (CoordinateId vertex : element.vertices) {
+            hasFin |= result.coordinates[vertex][X] > 1.0 + 1e-6;
+        }
+    }
+    EXPECT_TRUE(hasFin);
+}
+
+TEST_F(ConformalMesherTest, meshWithFinIsTheSameForAnyNumberOfThreads)
+{
+    const Mesh input = buildCubeSurfaceMeshWithFin(0.5);
+    ConformalMesherOptions options;
+    options.volumeGroups = {0};
+    options.snapperOptions.edgePoints = 4;
+    options.snapperOptions.forbiddenLength = 0.25;
+
+    const Mesh reference = withNumberOfThreads(1, [&] {
+        return ConformalMesher(input, options).mesh();
+    });
+    for (const int threads : {2, 7}) {
+        SCOPED_TRACE("threads = " + std::to_string(threads));
+        EXPECT_EQ(reference, withNumberOfThreads(threads, [&] {
+            return ConformalMesher(input, options).mesh();
+        }));
+    }
+}
+
+TEST_F(ConformalMesherTest, meshesDetachedOpenSurfaceOfMarkedVolume)
+{
+    Mesh input = buildCubeSurfaceMesh(0.5);
+    const CoordinateId first = input.coordinates.size();
+    input.coordinates.insert(input.coordinates.end(), {
+        Coordinate({-0.75, -0.75, 1.75}),
+        Coordinate({ 1.75, -0.75, 1.75}),
+        Coordinate({ 1.75,  1.75, 1.75}),
+        Coordinate({-0.75,  1.75, 1.75})});
+    input.groups[0].elements.push_back(Element({first, first + 1, first + 2}));
+    input.groups[0].elements.push_back(Element({first, first + 2, first + 3}));
+    ConformalMesherOptions options;
+    options.volumeGroups = {0};
+    options.snapperOptions.edgePoints = 4;
+    options.snapperOptions.forbiddenLength = 0.25;
+
+    Mesh result;
+    ASSERT_NO_THROW(result = ConformalMesher(input, options).mesh());
+
+    ASSERT_EQ(1, result.groups.size());
+    bool hasSheet = false;
+    for (const Element& element : result.groups[0].elements) {
+        bool onSheet = true;
+        for (CoordinateId vertex : element.vertices) {
+            onSheet &= result.coordinates[vertex][Z] > 1.5;
+        }
+        hasSheet |= onSheet;
+    }
+    EXPECT_TRUE(hasSheet);
+}
+
 TEST_F(ConformalMesherTest, acceptsMultipleRegionsWithoutPreservingTheirCount)
 {
     Mesh input = buildCubeSurfaceMesh(0.5);
@@ -907,6 +1119,72 @@ TEST_F(ConformalMesherTest, staircasesPlanarVolumeDegeneration)
 
     EXPECT_GT(countMeshElementsIf(result, isQuad), 0);
     EXPECT_NO_THROW(checkNoCellsAreCrossed(result));
+}
+
+TEST_F(ConformalMesherTest, volumeKeepsEndSegmentsNotCoveredByTheVolume)
+{
+    // Unit cube whose x = 1 face is moved to x = 0.87. With
+    // forbiddenLength = 0.25 and edgePoints = 4, the volume lies on the
+    // x < 0.87 side, so the end segment next to the corner at x = 1 is
+    // PEC-free: snapping that face to 0.85 or 0.95 would leave a PEC-free
+    // segment shorter than forbiddenLength. Both surface and volume snap it
+    // to x = 0.75.
+    Mesh input = buildCubeSurfaceMesh(1.0);
+    for (Coordinate& coordinate : input.coordinates) {
+        if (coordinate[X] == 1.0) {
+            coordinate[X] = 0.87;
+        }
+    }
+
+    ConformalMesherOptions surfaceOptions;
+    surfaceOptions.snapperOptions.edgePoints = 4;
+    surfaceOptions.snapperOptions.forbiddenLength = 0.25;
+    const Mesh surface = ConformalMesher(input, surfaceOptions).mesh();
+    EXPECT_TRUE(groupHasVertexWithX(surface, 0.75));
+    EXPECT_FALSE(groupHasVertexWithX(surface, 0.85));
+    EXPECT_NO_THROW(checkNoCellsAreCrossed(surface));
+
+    ConformalMesherOptions volumeOptions = surfaceOptions;
+    volumeOptions.volumeGroups = {0};
+    const Mesh volume = ConformalMesher(input, volumeOptions).mesh();
+    ASSERT_FALSE(volume.groups[0].elements.empty());
+    EXPECT_TRUE(isAClosedTopology(volume.groups[0].elements));
+    EXPECT_TRUE(groupHasVertexWithX(volume, 0.75));
+    EXPECT_FALSE(groupHasVertexWithX(volume, 0.85));
+    EXPECT_NO_THROW(checkNoCellsAreCrossed(volume));
+    EXPECT_NO_THROW(checkNoNullAreasExist(volume));
+}
+
+TEST_F(ConformalMesherTest, volumeSnapsInsideEndSegmentsCoveredByTheVolume)
+{
+    // Same cube with the x = 0 face moved to x = 0.87, so the volume lies on
+    // the x > 0.87 side. The end segment next to the corner at x = 1 is now
+    // covered by the volume and the volume may snap the x = 0.87 face to
+    // x = 0.85, while a surface snaps it to x = 0.75.
+    Mesh input = buildCubeSurfaceMesh(1.0);
+    for (Coordinate& coordinate : input.coordinates) {
+        if (coordinate[X] == 0.0) {
+            coordinate[X] = 0.87;
+        }
+    }
+
+    ConformalMesherOptions surfaceOptions;
+    surfaceOptions.snapperOptions.edgePoints = 4;
+    surfaceOptions.snapperOptions.forbiddenLength = 0.25;
+    const Mesh surface = ConformalMesher(input, surfaceOptions).mesh();
+    EXPECT_TRUE(groupHasVertexWithX(surface, 0.75));
+    EXPECT_FALSE(groupHasVertexWithX(surface, 0.85));
+    EXPECT_NO_THROW(checkNoCellsAreCrossed(surface));
+
+    ConformalMesherOptions volumeOptions = surfaceOptions;
+    volumeOptions.volumeGroups = {0};
+    const Mesh volume = ConformalMesher(input, volumeOptions).mesh();
+    ASSERT_FALSE(volume.groups[0].elements.empty());
+    EXPECT_TRUE(isAClosedTopology(volume.groups[0].elements));
+    EXPECT_TRUE(groupHasVertexWithX(volume, 0.85));
+    EXPECT_FALSE(groupHasVertexWithX(volume, 0.75));
+    EXPECT_NO_THROW(checkNoCellsAreCrossed(volume));
+    EXPECT_NO_THROW(checkNoNullAreasExist(volume));
 }
 
 TEST_F(ConformalMesherTest, staircasesLinearVolumeDegeneration)
@@ -952,6 +1230,27 @@ TEST_F(ConformalMesherTest, staircasesPointVolumeDegeneration)
 }
 
 #if APP_LOADED
+
+TEST_F(ConformalMesherTest, meshIsTheSameForAnyNumberOfThreads)
+{
+    Mesh inputMesh = vtkIO::readInputMesh("testData/cases/alhambra/alhambra.stl");
+    inputMesh.grid[X] = utils::GridTools::linspace(-60.0, 60.0, 61);
+    inputMesh.grid[Y] = utils::GridTools::linspace(-60.0, 60.0, 61);
+    inputMesh.grid[Z] = utils::GridTools::linspace(-9.36367, 18.72734, 16);
+    ConformalMesherOptions options;
+    options.snapperOptions.edgePoints = 10;
+    options.snapperOptions.forbiddenLength = 0.05;
+
+    const Mesh reference = withNumberOfThreads(1, [&] {
+        return ConformalMesher(inputMesh, options).mesh();
+    });
+    for (const int threads : {2, 7, 48}) {
+        SCOPED_TRACE("threads = " + std::to_string(threads));
+        EXPECT_EQ(reference, withNumberOfThreads(threads, [&] {
+            return ConformalMesher(inputMesh, options).mesh();
+        }));
+    }
+}
 
 TEST_F(ConformalMesherTest, sphere)
 {
@@ -1097,6 +1396,59 @@ TEST_F(ConformalMesherTest, alhambraWithEdgePointsHasNoNonConformalCells)
         EXPECT_EQ(0, ConformalMesher::cellsWithMoreThanAPathPerFace(mesh).size());
         EXPECT_EQ(0, ConformalMesher::cellsContainingNodeOrLineElements(mesh).size());
         EXPECT_EQ(0, ConformalMesher::cellsWithInvalidSurfaceOrientations(mesh).size());
+    }
+}
+
+TEST_F(ConformalMesherTest, plateWithCircularHoleIsNotStaircased)
+{
+    // Regression test for issue #128: a 100 mm plate with a centred circular
+    // hole of radius 21.5 mm, meshed on a 10 mm grid, had cells around the
+    // hole structured whenever the forbidden length or the number of edge
+    // points allowed the snapper to move the arc of the hole, which left the
+    // corners of the hole as a staircase. The plate is triangulated cell by
+    // cell, so the only vertices on cell edges are the crossings of the hole.
+    constexpr double plateSide = 100.0;
+    constexpr double holeRadius = 21.5;
+    constexpr double cellSize = 10.0;
+
+    Mesh inputMesh = vtkIO::readInputMesh(
+        "testData/cases/plateWithHole/plate_with_hole_r21p5.stl");
+    inputMesh.grid[X] = utils::GridTools::linspace(0.0, plateSide, 11);
+    inputMesh.grid[Y] = utils::GridTools::linspace(0.0, plateSide, 11);
+    inputMesh.grid[Z] = utils::GridTools::linspace(-10.0, 10.0, 3);
+
+    for (const double forbiddenLength : { 0.0, 0.1, 0.2 }) {
+        for (const std::size_t edgePoints : { 2, 3, 5 }) {
+            SCOPED_TRACE("forbiddenLength=" + std::to_string(forbiddenLength)
+                + ", edgePoints=" + std::to_string(edgePoints));
+            ConformalMesherOptions options;
+            options.snapperOptions.forbiddenLength = forbiddenLength;
+            options.snapperOptions.edgePoints = edgePoints;
+            options.compress = false;
+
+            const Mesh mesh = ConformalMesher(inputMesh, options).mesh();
+
+            const std::vector<Coordinate> corners =
+                holeOutlineCorners(mesh, plateSide);
+            ASSERT_FALSE(corners.empty());
+
+            // Snapping moves a crossing along its cell edge by at most half
+            // the largest gap between snap points. A staircased corner cell
+            // leaves a corner of the outline on a grid node 6.8 mm away from
+            // the circle.
+            const double largestGap = std::max(
+                forbiddenLength,
+                (1.0 - 2.0 * forbiddenLength) / double(edgePoints + 1));
+            const double tolerance = 0.5 * largestGap * cellSize + 0.5;
+            for (const Coordinate& corner : corners) {
+                const double distanceToCircle = std::abs(
+                    std::hypot(corner[X] - plateSide / 2, corner[Y] - plateSide / 2)
+                    - holeRadius);
+                EXPECT_LE(distanceToCircle, tolerance)
+                    << "outline corner at " << corner.str();
+            }
+            EXPECT_TRUE(isInvariantUnderPlateSymmetries(corners, plateSide));
+        }
     }
 }
 

@@ -14,6 +14,7 @@
 #include "utils/MeshTools.h"
 #include "utils/CoordGraph.h"
 #include "utils/RedundancyCleaner.h"
+#include "utils/Parallel.h"
 
 #include <cmath>
 #include <limits>
@@ -442,6 +443,52 @@ std::vector<Elements> splitAtNonManifoldEdges(const Elements& surfaceFaces)
     return result;
 }
 
+std::string describeGroup(const Mesh& mesh, GroupId groupId)
+{
+    std::stringstream description;
+    description << groupId;
+    if (!mesh.groups[groupId].name.empty()) {
+        description << " (" << mesh.groups[groupId].name << ")";
+    }
+    return description.str();
+}
+
+// Open faces of volume groups (fins, detached sheets) are meshed as
+// temporary surface groups appended after the input groups, so that the
+// snapper and the volume checks only see the closed shells. Returns the
+// volume group owning each appended group.
+std::vector<GroupId> appendOpenSurfaceGroups(Mesh& mesh, const Mesh& openSurfaces)
+{
+    std::vector<GroupId> owners;
+    const CoordinateId coordinateOffset = mesh.coordinates.size();
+    for (GroupId groupId = 0; groupId < openSurfaces.groups.size(); ++groupId) {
+        const Group& open = openSurfaces.groups[groupId];
+        if (open.elements.empty()) {
+            continue;
+        }
+        Group group{mesh.groups[groupId].name, {}};
+        mergeGroup(group, open, coordinateOffset);
+        mesh.groups.push_back(std::move(group));
+        owners.push_back(groupId);
+    }
+    if (!owners.empty()) {
+        mesh.coordinates.insert(mesh.coordinates.end(),
+            openSurfaces.coordinates.begin(), openSurfaces.coordinates.end());
+    }
+    return owners;
+}
+
+void foldOpenSurfaceGroups(Mesh& mesh, const std::vector<GroupId>& owners)
+{
+    const std::size_t firstAppended = mesh.groups.size() - owners.size();
+    for (std::size_t i = 0; i < owners.size(); ++i) {
+        const Elements& open = mesh.groups[firstAppended + i].elements;
+        Elements& owner = mesh.groups[owners[i]].elements;
+        owner.insert(owner.end(), open.begin(), open.end());
+    }
+    mesh.groups.resize(firstAppended);
+}
+
 void validateConformalVolumeComponents(
     const Mesh& mesh,
     const std::set<GroupId>& volumeGroups)
@@ -469,7 +516,8 @@ void validateConformalVolumeComponents(
             surfaceFaces = closedSurfaceCore(surfaceFaces);
             if (surfaceFaces.empty()) {
                 std::stringstream message;
-                message << "Invalid conformal volume group " << groupId
+                message << "Invalid conformal volume group "
+                    << describeGroup(mesh, groupId)
                     << " component " << componentId
                     << ": a three-dimensional component has no closed surface region.";
                 throw std::runtime_error(message.str());
@@ -501,7 +549,8 @@ void validateConformalVolumeComponents(
             }
             if (!foundClosedRegion) {
                 std::stringstream message;
-                message << "Invalid conformal volume group " << groupId
+                message << "Invalid conformal volume group "
+                    << describeGroup(mesh, groupId)
                     << " component " << componentId
                     << ": a three-dimensional component has no closed volume region.";
                 throw std::runtime_error(message.str());
@@ -746,12 +795,10 @@ std::size_t countPathsInCellBound(
     const GridTools& gT,
     const Mesh& mesh,
     const Cell& cell,
-    const ElementsView& elementsInCell,
+    const IdSet& vIds,
+    const Elements& cellEdges,
     const std::pair<Axis, Side>& bound)
 {
-    auto cG = CoordGraph(elementsInCell);
-    auto vIds = cG.getVertices();
-        
     std::size_t pathsInCellBound = 0;
 
     // Get vertices in the cell bound.
@@ -770,7 +817,7 @@ std::size_t countPathsInCellBound(
     // Isolated vertices are not included.
     // Edges between two triangles are removed.
     CoordGraph cellBoundGraph;
-    for (const auto& line: cG.getEdgesAsLines()) {
+    for (const auto& line: cellEdges) {
         const auto& v0 = line.vertices[0];
         const auto& v1 = line.vertices[1];
         if (!vIdsInBound.count(v0) || !vIdsInBound.count(v1)) {
@@ -794,24 +841,37 @@ std::size_t countPathsInCellBound(
 
 std::set<Cell> ConformalMesher::cellsWithMoreThanAPathPerFace(const Mesh& mesh)
 {
-    std::set<Cell> res;
-    
     const auto gT = GridTools(mesh.grid);
-    
-    for (auto const& c: buildCellMapForAllElements(mesh)) {
+    const auto cellMap = buildCellMapForAllElements(mesh);
+    const std::vector<std::pair<Cell, std::vector<const Element*>>> cells(
+        cellMap.begin(), cellMap.end());
+
+    // Cells are independent: each thread collects its own result.
+    std::vector<std::vector<Cell>> found(utils::parallel::numberOfThreads());
+    #pragma omp parallel for schedule(dynamic, 64)
+    for (std::int64_t i = 0; i < static_cast<std::int64_t>(cells.size()); ++i) {
+        const auto& [cell, elements] = cells[i];
+        // The graph of the cell is the same for its six bounds.
+        const CoordGraph cellGraph(elements);
+        const IdSet vertices = cellGraph.getVertices();
+        const Elements edges = cellGraph.getEdgesAsLines();
+        auto& result = found[utils::parallel::threadNumber()];
         for (Axis x: {X, Y, Z}) {
             for (Side s: {L, U}) {
-                auto pathsInCellBound = countPathsInCellBound(gT, mesh, c.first, c.second, {x,s});
-                if (pathsInCellBound > 1) {
-                    res.insert(c.first);
-                    Cell adjacentCell = c.first;
-                    adjacentCell[x] = c.first[x] + (s == L ? -1 : 1);
-                    res.insert(adjacentCell);
+                if (countPathsInCellBound(gT, mesh, cell, vertices, edges, {x, s}) > 1) {
+                    result.push_back(cell);
+                    Cell adjacentCell = cell;
+                    adjacentCell[x] = cell[x] + (s == L ? -1 : 1);
+                    result.push_back(adjacentCell);
                 }
             }
         }
     }
- 
+
+    std::set<Cell> res;
+    for (const auto& cellsOfThread : found) {
+        res.insert(cellsOfThread.begin(), cellsOfThread.end());
+    }
     return res;
 }
 
@@ -1081,10 +1141,16 @@ Mesh ConformalMesher::mesh() const
     
     auto res = buildSurfaceMesh(inputMesh_, opts_.volumeGroups);
     auto volumes = buildVolumeMesh(inputMesh_, opts_.volumeGroups);
+    Mesh openSurfaces;
     if (!volumes.emptyOfElements()) {
-        volumes = VolumeShellExtractor(volumes).getMesh();
+        const VolumeShellExtractor extractor(volumes);
+        volumes = extractor.getMesh();
+        openSurfaces = extractor.getOpenSurfaceMesh();
+        logOpenSurfacesInVolumeGroups(openSurfaces);
     }
     mergeMesh(res, volumes);
+    const std::vector<GroupId> openSurfaceOwners =
+        appendOpenSurfaceGroups(res, openSurfaces);
     RedundancyCleaner::cleanCoords(res);
 
     if (res.countElems() == 0) {
@@ -1108,7 +1174,9 @@ Mesh ConformalMesher::mesh() const
     const Mesh conformalMeshBeforeSnapping = res;
 
     log("Snapping.", 1);
-    const Snapper snapper(res, opts_.snapperOptions);
+    auto snapperOpts = opts_.snapperOptions;
+    snapperOpts.volumeGroups = opts_.volumeGroups;
+    const Snapper snapper(res, snapperOpts);
     res = snapper.getMesh();
 
     Mesh conformalMeshBeforeStructuring = res;
@@ -1225,7 +1293,7 @@ Mesh ConformalMesher::mesh() const
     utils::meshTools::convertToAbsoluteCoordinates(res);
 
     validateConformalVolumeComponents(res, opts_.volumeGroups);
-
+    foldOpenSurfaceGroups(res, openSurfaceOwners);
 
     return res;
 }
