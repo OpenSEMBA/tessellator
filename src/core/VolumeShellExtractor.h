@@ -11,9 +11,9 @@ public:
     // Closed, outward oriented triangle shell of every group.
     Mesh getMesh() const;
 
-    // Faces of surface groups that do not take part in any closed shell,
-    // such as fins attached to a solid or detached sheets. They keep the
-    // group layout of the input and must be meshed as surfaces.
+    // Triangulated faces of surface groups that do not take part in any
+    // closed shell, such as fins attached to a solid or detached sheets.
+    // They keep the group layout of the input and must be meshed as surfaces.
     Mesh getOpenSurfaceMesh() const;
 
 private:

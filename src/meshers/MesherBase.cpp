@@ -82,7 +82,7 @@ void MesherBase::logOpenSurfacesInVolumeGroups(const Mesh& openSurfaces) const
             msg << " (" << group.name << ")";
         }
         msg << " has " << group.elements.size()
-            << " open faces, meshed as surfaces.";
+            << " open triangles, meshed as surfaces.";
         log(msg.str(), 1);
     }
 }

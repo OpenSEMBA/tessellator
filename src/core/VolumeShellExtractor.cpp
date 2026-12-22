@@ -244,7 +244,8 @@ struct SurfaceParts {
 
 // Repeatedly removes the faces having an edge that no other remaining face
 // uses. What remains is the part of the surface that can enclose volumes;
-// the removed faces (fins, flaps, detached sheets) are open surfaces.
+// the removed faces (fins, flaps, detached sheets) are open surfaces, which
+// are returned as triangles because the slicer does not support quads.
 SurfaceParts splitOpenFaces(const Elements& elements)
 {
     std::map<Edge, std::vector<ElementId>> edgeElements;
@@ -290,8 +291,14 @@ SurfaceParts splitOpenFaces(const Elements& elements)
 
     SurfaceParts result;
     for (ElementId elementId = 0; elementId < elements.size(); ++elementId) {
-        (removed[elementId] ? result.open : result.closed)
-            .push_back(elements[elementId]);
+        const Element& element = elements[elementId];
+        if (!removed[elementId]) {
+            result.closed.push_back(element);
+            continue;
+        }
+        const Elements triangles = triangulatePolygon(element.vertices);
+        result.open.insert(
+            result.open.end(), triangles.begin(), triangles.end());
     }
     return result;
 }
