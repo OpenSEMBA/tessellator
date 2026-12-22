@@ -69,6 +69,24 @@ void MesherBase::logGridSize(const Grid& g) const
     log(msg.str(), 2);
 }
 
+void MesherBase::logOpenSurfacesInVolumeGroups(const Mesh& openSurfaces) const
+{
+    for (GroupId groupId = 0; groupId < openSurfaces.groups.size(); ++groupId) {
+        const Group& group = openSurfaces.groups[groupId];
+        if (group.elements.empty()) {
+            continue;
+        }
+        std::stringstream msg;
+        msg << "Volume group " << groupId;
+        if (!group.name.empty()) {
+            msg << " (" << group.name << ")";
+        }
+        msg << " has " << group.elements.size()
+            << " open triangles, meshed as surfaces.";
+        log(msg.str(), 1);
+    }
+}
+
 MesherBase::MesherBase(const Mesh& inputMesh) : originalGrid_{inputMesh.grid}
 {
     log("Input mesh information.", 1);

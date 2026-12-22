@@ -871,6 +871,27 @@ static Mesh buildCubeSurfaceMesh(double stepSize)
     return Mesh{ grid, coords, groups };
 }
 
+static Mesh buildCubeSurfaceMeshWithFin(double stepSize)
+{
+    // Unit cube with a sloped open fin attached to its top edge at x = 1.
+    Mesh mesh = buildCubeSurfaceMesh(stepSize);
+    mesh.coordinates.push_back(Coordinate({ 1.8, 0.0, 1.6 }));
+    mesh.coordinates.push_back(Coordinate({ 1.8, 1.0, 1.6 }));
+    mesh.groups[0].elements.push_back(Element({ 4, 8, 9 }));
+    mesh.groups[0].elements.push_back(Element({ 4, 9, 3 }));
+    return mesh;
+}
+
+static Mesh buildCubeSurfaceMeshWithQuadFin(double stepSize)
+{
+    // Same shape as buildCubeSurfaceMeshWithFin, with the fin as one quad.
+    Mesh mesh = buildCubeSurfaceMeshWithFin(stepSize);
+    auto& elements = mesh.groups[0].elements;
+    elements.resize(elements.size() - 2);
+    elements.push_back(Element({ 4, 8, 9, 3 }, Element::Type::Surface));
+    return mesh;
+}
+
 static Mesh buildCubeVolumeMesh(double stepSize)
 {
     const double boxMin = -1.0;

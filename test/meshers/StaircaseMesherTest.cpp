@@ -591,6 +591,67 @@ TEST_F(StaircaseMesherTest, mesh_surface_volume_2x2_without_compression){
 
 }
 
+TEST_F(StaircaseMesherTest, mesh_surface_volume_with_fin_meshes_fin_as_surface){
+
+    Mesh m = buildCubeSurfaceMeshWithFin(0.5);
+    m.groups[0].name = "solid_with_fin";
+    meshlib::meshers::StaircaseMesherOptions opts;
+    opts.volumeGroups.insert(0);
+    opts.compress = false;
+
+    Mesh staircasedMesh;
+    ASSERT_NO_THROW(staircasedMesh = StaircaseMesher(m, opts).mesh());
+
+    ASSERT_EQ(1, staircasedMesh.groups.size());
+    EXPECT_EQ("solid_with_fin", staircasedMesh.groups[0].name);
+    // Same hexahedra as the cube alone, plus the staircased fin.
+    EXPECT_EQ(4, countMeshElementsIf(staircasedMesh, isHexahedron));
+    EXPECT_GT(countMeshElementsIf(staircasedMesh, isQuad), 0);
+    EXPECT_EQ(0, countMeshElementsIf(staircasedMesh, isTriangle));
+    for (const Element& element : staircasedMesh.groups[0].elements) {
+        if (!element.isQuad()) {
+            continue;
+        }
+        for (CoordinateId vertex : element.vertices) {
+            EXPECT_GE(staircasedMesh.coordinates[vertex][X], 1.0);
+        }
+    }
+}
+
+TEST_F(StaircaseMesherTest, mesh_surface_volume_with_quad_fin_meshes_fin_as_surface){
+
+    Mesh m = buildCubeSurfaceMeshWithQuadFin(0.5);
+    meshlib::meshers::StaircaseMesherOptions opts;
+    opts.volumeGroups.insert(0);
+    opts.compress = false;
+
+    Mesh staircasedMesh;
+    ASSERT_NO_THROW(staircasedMesh = StaircaseMesher(m, opts).mesh());
+
+    ASSERT_EQ(1, staircasedMesh.groups.size());
+    EXPECT_EQ(4, countMeshElementsIf(staircasedMesh, isHexahedron));
+    bool hasFin = false;
+    for (const Element& element : staircasedMesh.groups[0].elements) {
+        if (!element.isQuad()) {
+            continue;
+        }
+        for (CoordinateId vertex : element.vertices) {
+            hasFin |= staircasedMesh.coordinates[vertex][X] > 1.0 + 1e-6;
+        }
+    }
+    EXPECT_TRUE(hasFin);
+}
+
+TEST_F(StaircaseMesherTest, mesh_surface_volume_without_closed_part_is_rejected){
+
+    Mesh m = buildTetSurfaceMesh(0.5);
+    m.groups[0].elements.pop_back();
+    meshlib::meshers::StaircaseMesherOptions opts;
+    opts.volumeGroups.insert(0);
+
+    EXPECT_THROW(StaircaseMesher(m, opts), std::runtime_error);
+}
+
 TEST_F(StaircaseMesherTest, mesh_surface_volume_2x2_does_not_compress_split_hexahedra){
 
 	Mesh m = buildCubeSurfaceMesh(0.5);

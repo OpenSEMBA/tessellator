@@ -67,32 +67,46 @@ Elements triangulatePolygon(const Polygon& polygon)
     throw std::logic_error("Only triangle and quad faces can be triangulated.");
 }
 
-[[noreturn]] void fail(GroupId groupId, const std::string& reason)
+// Group-independent validation failure. The constructor adds the group id
+// and name to the message.
+class InvalidGroup : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+[[noreturn]] void fail(const std::string& reason)
 {
-    std::stringstream message;
-    message << "Invalid volume group " << groupId << ": " << reason;
-    throw std::runtime_error(message.str());
+    throw InvalidGroup(reason);
+}
+
+std::string describeGroup(GroupId groupId, const std::string& name)
+{
+    std::stringstream description;
+    description << groupId;
+    if (!name.empty()) {
+        description << " (" << name << ")";
+    }
+    return description.str();
 }
 
 void validateVertexIds(
     const Element& element,
-    const Coordinates& coordinates,
-    GroupId groupId)
+    const Coordinates& coordinates)
 {
     std::set<CoordinateId> unique;
     for (const CoordinateId id : element.vertices) {
         if (id >= coordinates.size()) {
-            fail(groupId, "an element references a coordinate outside the mesh.");
+            fail("an element references a coordinate outside the mesh.");
         }
         for (std::size_t axis = 0; axis < 3; ++axis) {
             if (!std::isfinite(coordinates[id][axis])) {
-                fail(groupId, "an element references a non-finite coordinate.");
+                fail("an element references a non-finite coordinate.");
             }
         }
         unique.insert(id);
     }
     if (unique.size() != element.vertices.size()) {
-        fail(groupId, "an element contains repeated vertices.");
+        fail("an element contains repeated vertices.");
     }
 }
 
@@ -113,8 +127,7 @@ Face outwardFace(
 Elements outwardTriangles(
     const Polygon& polygon,
     const Coordinate& interior,
-    const Coordinates& coordinates,
-    GroupId groupId)
+    const Coordinates& coordinates)
 {
     Elements result = triangulatePolygon(polygon);
     for (Element& element : result) {
@@ -122,7 +135,7 @@ Elements outwardTriangles(
         element.vertices = {face[0], face[1], face[2]};
         if (utils::Geometry::isDegenerate(
                 utils::Geometry::asTriV(element, coordinates))) {
-            fail(groupId, "it contains a degenerate face.");
+            fail("it contains a degenerate face.");
         }
     }
     return result;
@@ -145,18 +158,17 @@ double signedVolume6(
 
 Elements extractVolumeBoundary(
     const Group& group,
-    const Coordinates& coordinates,
-    GroupId groupId)
+    const Coordinates& coordinates)
 {
     std::set<CoordinateIds> cells;
     std::map<Face, std::vector<Face>> faces;
 
     for (const Element& element : group.elements) {
-        validateVertexIds(element, coordinates, groupId);
+        validateVertexIds(element, coordinates);
         CoordinateIds cellKey = element.vertices;
         std::sort(cellKey.begin(), cellKey.end());
         if (!cells.insert(cellKey).second) {
-            fail(groupId, "it contains a duplicate volume element.");
+            fail("it contains a duplicate volume element.");
         }
 
         Coordinate interior;
@@ -193,21 +205,21 @@ Elements extractVolumeBoundary(
         Elements cellFaces;
         for (const Polygon& polygon : cellPolygons) {
             Elements triangles = outwardTriangles(
-                polygon, interior, coordinates, groupId);
+                polygon, interior, coordinates);
             cellFaces.insert(cellFaces.end(), triangles.begin(), triangles.end());
             for (const Element& triangle : triangles) {
                 const Face face = asFace(triangle);
                 auto& occurrences = faces[faceKey(face)];
                 occurrences.push_back(face);
                 if (occurrences.size() > 2) {
-                    fail(groupId, "a volume face is shared more than twice.");
+                    fail("a volume face is shared more than twice.");
                 }
             }
         }
 
         if (std::abs(signedVolume6(cellFaces, coordinates, interior))
             <= utils::Geometry::NORM_TOLERANCE) {
-            fail(groupId, "it contains a degenerate volume element.");
+            fail("it contains a degenerate volume element.");
         }
     }
 
@@ -220,29 +232,93 @@ Elements extractVolumeBoundary(
         }
     }
     if (boundary.empty()) {
-        fail(groupId, "its volume elements have no external boundary.");
+        fail("its volume elements have no external boundary.");
     }
     return boundary;
 }
 
+struct SurfaceParts {
+    Elements closed;
+    Elements open;
+};
+
+// Repeatedly removes the faces having an edge that no other remaining face
+// uses. What remains is the part of the surface that can enclose volumes;
+// the removed faces (fins, flaps, detached sheets) are open surfaces, which
+// are returned as triangles because the slicer does not support quads.
+SurfaceParts splitOpenFaces(const Elements& elements)
+{
+    std::map<Edge, std::vector<ElementId>> edgeElements;
+    for (ElementId elementId = 0; elementId < elements.size(); ++elementId) {
+        const auto& vertices = elements[elementId].vertices;
+        for (std::size_t vertex = 0; vertex < vertices.size(); ++vertex) {
+            edgeElements[edgeKey(
+                vertices[vertex], vertices[(vertex + 1) % vertices.size()])]
+                .push_back(elementId);
+        }
+    }
+
+    std::map<Edge, std::size_t> edgeUses;
+    std::queue<ElementId> pending;
+    std::vector<bool> removed(elements.size(), false);
+    for (const auto& entry : edgeElements) {
+        edgeUses[entry.first] = entry.second.size();
+        if (entry.second.size() == 1) {
+            pending.push(entry.second.front());
+        }
+    }
+    while (!pending.empty()) {
+        const ElementId current = pending.front();
+        pending.pop();
+        if (removed[current]) {
+            continue;
+        }
+        removed[current] = true;
+        const auto& vertices = elements[current].vertices;
+        for (std::size_t vertex = 0; vertex < vertices.size(); ++vertex) {
+            const Edge edge = edgeKey(
+                vertices[vertex], vertices[(vertex + 1) % vertices.size()]);
+            if (--edgeUses[edge] != 1) {
+                continue;
+            }
+            for (ElementId neighbor : edgeElements[edge]) {
+                if (!removed[neighbor]) {
+                    pending.push(neighbor);
+                }
+            }
+        }
+    }
+
+    SurfaceParts result;
+    for (ElementId elementId = 0; elementId < elements.size(); ++elementId) {
+        const Element& element = elements[elementId];
+        if (!removed[elementId]) {
+            result.closed.push_back(element);
+            continue;
+        }
+        const Elements triangles = triangulatePolygon(element.vertices);
+        result.open.insert(
+            result.open.end(), triangles.begin(), triangles.end());
+    }
+    return result;
+}
+
 Elements extractSurfaceBoundary(
-    const Group& group,
-    const Coordinates& coordinates,
-    GroupId groupId)
+    const Elements& elements,
+    const Coordinates& coordinates)
 {
     Elements boundary;
     std::set<Face> faces;
-    for (const Element& element : group.elements) {
-        validateVertexIds(element, coordinates, groupId);
+    for (const Element& element : elements) {
         Elements triangles = triangulatePolygon(element.vertices);
         for (const Element& triangle : triangles) {
             const Face face = asFace(triangle);
             if (!faces.insert(faceKey(face)).second) {
-                fail(groupId, "it contains a duplicate surface face.");
+                fail("it contains a duplicate surface face.");
             }
             if (utils::Geometry::isDegenerate(
                     utils::Geometry::asTriV(triangle, coordinates))) {
-                fail(groupId, "it contains a degenerate surface face.");
+                fail("it contains a degenerate surface face.");
             }
             boundary.push_back(triangle);
         }
@@ -267,7 +343,7 @@ int edgeDirection(const Element& face, const Edge& edge)
 
 using EdgeFaces = std::map<Edge, std::vector<ElementId>>;
 
-EdgeFaces buildEdgeFaces(const Elements& faces, GroupId groupId)
+EdgeFaces buildEdgeFaces(const Elements& faces)
 {
     EdgeFaces edgeFaces;
     for (ElementId faceId = 0; faceId < faces.size(); ++faceId) {
@@ -279,10 +355,10 @@ EdgeFaces buildEdgeFaces(const Elements& faces, GroupId groupId)
     }
     for (const auto& entry : edgeFaces) {
         if (entry.second.size() == 1) {
-            fail(groupId, "its surface is open.");
+            fail("its surface is open.");
         }
         if (entry.second.size() != 2) {
-            fail(groupId, "its surface contains a non-manifold edge.");
+            fail("its surface contains a non-manifold edge.");
         }
     }
     return edgeFaces;
@@ -290,8 +366,7 @@ EdgeFaces buildEdgeFaces(const Elements& faces, GroupId groupId)
 
 void validateVertexFans(
     const Elements& faces,
-    const EdgeFaces& edgeFaces,
-    GroupId groupId)
+    const EdgeFaces& edgeFaces)
 {
     std::map<CoordinateId, std::set<ElementId>> vertexFaces;
     std::map<CoordinateId, std::map<ElementId, std::set<ElementId>>> adjacency;
@@ -326,15 +401,14 @@ void validateVertexFans(
             }
         }
         if (visited.size() != incident.size()) {
-            fail(groupId, "its surface contains a non-manifold vertex.");
+            fail("its surface contains a non-manifold vertex.");
         }
     }
 }
 
 std::vector<std::vector<ElementId>> orientComponents(
     Elements& faces,
-    const EdgeFaces& edgeFaces,
-    GroupId groupId)
+    const EdgeFaces& edgeFaces)
 {
     struct Neighbor {
         ElementId face;
@@ -371,7 +445,7 @@ std::vector<std::vector<ElementId>> orientComponents(
                     flipped[neighbor.face] = required;
                     pending.push(neighbor.face);
                 } else if (flipped[neighbor.face] != required) {
-                    fail(groupId, "its surface is not orientable.");
+                    fail("its surface is not orientable.");
                 }
             }
         }
@@ -387,8 +461,7 @@ std::vector<std::vector<ElementId>> orientComponents(
 void orientOutward(
     Elements& faces,
     const Coordinates& coordinates,
-    const std::vector<std::vector<ElementId>>& components,
-    GroupId groupId)
+    const std::vector<std::vector<ElementId>>& components)
 {
     for (const auto& component : components) {
         const Coordinate origin = coordinates[faces[component.front()].vertices[0]];
@@ -399,7 +472,7 @@ void orientOutward(
                 * ((coordinates[face[1]] - origin) ^ (coordinates[face[2]] - origin));
         }
         if (std::abs(volume6) <= utils::Geometry::NORM_TOLERANCE) {
-            fail(groupId, "a closed component encloses zero volume.");
+            fail("a closed component encloses zero volume.");
         }
         if (volume6 < 0.0) {
             for (ElementId faceId : component) {
@@ -409,10 +482,14 @@ void orientOutward(
     }
 }
 
-Elements extractGroupShell(
+struct GroupShell {
+    Elements shell;
+    Elements openSurfaces;
+};
+
+GroupShell extractGroupShell(
     const Group& group,
-    const Coordinates& coordinates,
-    GroupId groupId)
+    const Coordinates& coordinates)
 {
     if (group.elements.empty()) {
         return {};
@@ -429,10 +506,10 @@ Elements extractGroupShell(
             return element.isTetrahedron() || element.isHexahedron();
         });
     if (hasSurfaces && hasVolumes) {
-        fail(groupId, "surface faces and volume elements cannot be mixed.");
+        fail("surface faces and volume elements cannot be mixed.");
     }
     if (!hasSurfaces && !hasVolumes) {
-        fail(groupId,
+        fail(
             "only triangles, quads, tetrahedrons, or hexahedrons are supported.");
     }
     if (!std::all_of(
@@ -442,37 +519,68 @@ Elements extractGroupShell(
                     ? element.isTriangle() || element.isQuad()
                     : element.isTetrahedron() || element.isHexahedron();
             })) {
-        fail(groupId,
+        fail(
             "only triangles, quads, tetrahedrons, or hexahedrons are supported.");
     }
 
-    Elements faces = hasSurfaces
-        ? extractSurfaceBoundary(group, coordinates, groupId)
-        : extractVolumeBoundary(group, coordinates, groupId);
-    const EdgeFaces edgeFaces = buildEdgeFaces(faces, groupId);
-    validateVertexFans(faces, edgeFaces, groupId);
-    const auto components = orientComponents(faces, edgeFaces, groupId);
-    orientOutward(faces, coordinates, components, groupId);
+    GroupShell result;
+    Elements faces;
+    if (hasSurfaces) {
+        for (const Element& element : group.elements) {
+            validateVertexIds(element, coordinates);
+        }
+        SurfaceParts parts = splitOpenFaces(group.elements);
+        if (parts.closed.empty()) {
+            fail("its surface is open.");
+        }
+        result.openSurfaces = std::move(parts.open);
+        faces = extractSurfaceBoundary(parts.closed, coordinates);
+    } else {
+        faces = extractVolumeBoundary(group, coordinates);
+    }
+    const EdgeFaces edgeFaces = buildEdgeFaces(faces);
+    validateVertexFans(faces, edgeFaces);
+    const auto components = orientComponents(faces, edgeFaces);
+    orientOutward(faces, coordinates, components);
     std::sort(faces.begin(), faces.end(), [](const Element& first, const Element& second) {
         return faceKey(asFace(first)) < faceKey(asFace(second));
     });
-    return faces;
+    result.shell = std::move(faces);
+    return result;
 }
 
 }
 
-VolumeShellExtractor::VolumeShellExtractor(const Mesh& volumeMesh) : mesh_(volumeMesh)
+VolumeShellExtractor::VolumeShellExtractor(const Mesh& volumeMesh) :
+    mesh_(volumeMesh),
+    openSurfaceMesh_(volumeMesh)
 {
     for (GroupId groupId = 0; groupId < mesh_.groups.size(); ++groupId) {
-        mesh_.groups[groupId].elements = extractGroupShell(
-            volumeMesh.groups[groupId], volumeMesh.coordinates, groupId);
+        const Group& group = volumeMesh.groups[groupId];
+        GroupShell groupShell;
+        try {
+            groupShell = extractGroupShell(group, volumeMesh.coordinates);
+        } catch (const InvalidGroup& error) {
+            throw std::runtime_error(
+                "Invalid volume group " + describeGroup(groupId, group.name)
+                + ": " + error.what());
+        }
+        mesh_.groups[groupId].elements = std::move(groupShell.shell);
+        openSurfaceMesh_.groups[groupId].elements =
+            std::move(groupShell.openSurfaces);
     }
     utils::RedundancyCleaner::cleanCoords(mesh_);
+    utils::RedundancyCleaner::cleanCoords(openSurfaceMesh_);
 }
 
 Mesh VolumeShellExtractor::getMesh() const
 {
     return mesh_;
+}
+
+Mesh VolumeShellExtractor::getOpenSurfaceMesh() const
+{
+    return openSurfaceMesh_;
 }
 
 }

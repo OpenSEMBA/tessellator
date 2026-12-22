@@ -829,6 +829,101 @@ TEST_F(ConformalMesherTest, rejectsOpenMarkedVolume)
         std::runtime_error);
 }
 
+TEST_F(ConformalMesherTest, meshesFinOfMarkedVolumeAsSurfaceOfTheSameGroup)
+{
+    Mesh input = buildCubeSurfaceMeshWithFin(0.5);
+    ConformalMesherOptions options;
+    options.volumeGroups = {0};
+    options.snapperOptions.edgePoints = 4;
+    options.snapperOptions.forbiddenLength = 0.25;
+
+    Mesh result;
+    ASSERT_NO_THROW(result = ConformalMesher(input, options).mesh());
+
+    ASSERT_EQ(1, result.groups.size());
+    bool hasFin = false;
+    for (const Element& element : result.groups[0].elements) {
+        for (CoordinateId vertex : element.vertices) {
+            hasFin |= result.coordinates[vertex][X] > 1.0 + 1e-6;
+        }
+    }
+    EXPECT_TRUE(hasFin);
+}
+
+TEST_F(ConformalMesherTest, meshesQuadFinOfMarkedVolumeAsSurfaceOfTheSameGroup)
+{
+    Mesh input = buildCubeSurfaceMeshWithQuadFin(0.5);
+    ConformalMesherOptions options;
+    options.volumeGroups = {0};
+    options.snapperOptions.edgePoints = 4;
+    options.snapperOptions.forbiddenLength = 0.25;
+
+    Mesh result;
+    ASSERT_NO_THROW(result = ConformalMesher(input, options).mesh());
+
+    ASSERT_EQ(1, result.groups.size());
+    bool hasFin = false;
+    for (const Element& element : result.groups[0].elements) {
+        if (!element.isTriangle() && !element.isQuad()) {
+            continue;
+        }
+        for (CoordinateId vertex : element.vertices) {
+            hasFin |= result.coordinates[vertex][X] > 1.0 + 1e-6;
+        }
+    }
+    EXPECT_TRUE(hasFin);
+}
+
+TEST_F(ConformalMesherTest, meshWithFinIsTheSameForAnyNumberOfThreads)
+{
+    const Mesh input = buildCubeSurfaceMeshWithFin(0.5);
+    ConformalMesherOptions options;
+    options.volumeGroups = {0};
+    options.snapperOptions.edgePoints = 4;
+    options.snapperOptions.forbiddenLength = 0.25;
+
+    const Mesh reference = withNumberOfThreads(1, [&] {
+        return ConformalMesher(input, options).mesh();
+    });
+    for (const int threads : {2, 7}) {
+        SCOPED_TRACE("threads = " + std::to_string(threads));
+        EXPECT_EQ(reference, withNumberOfThreads(threads, [&] {
+            return ConformalMesher(input, options).mesh();
+        }));
+    }
+}
+
+TEST_F(ConformalMesherTest, meshesDetachedOpenSurfaceOfMarkedVolume)
+{
+    Mesh input = buildCubeSurfaceMesh(0.5);
+    const CoordinateId first = input.coordinates.size();
+    input.coordinates.insert(input.coordinates.end(), {
+        Coordinate({-0.75, -0.75, 1.75}),
+        Coordinate({ 1.75, -0.75, 1.75}),
+        Coordinate({ 1.75,  1.75, 1.75}),
+        Coordinate({-0.75,  1.75, 1.75})});
+    input.groups[0].elements.push_back(Element({first, first + 1, first + 2}));
+    input.groups[0].elements.push_back(Element({first, first + 2, first + 3}));
+    ConformalMesherOptions options;
+    options.volumeGroups = {0};
+    options.snapperOptions.edgePoints = 4;
+    options.snapperOptions.forbiddenLength = 0.25;
+
+    Mesh result;
+    ASSERT_NO_THROW(result = ConformalMesher(input, options).mesh());
+
+    ASSERT_EQ(1, result.groups.size());
+    bool hasSheet = false;
+    for (const Element& element : result.groups[0].elements) {
+        bool onSheet = true;
+        for (CoordinateId vertex : element.vertices) {
+            onSheet &= result.coordinates[vertex][Z] > 1.5;
+        }
+        hasSheet |= onSheet;
+    }
+    EXPECT_TRUE(hasSheet);
+}
+
 TEST_F(ConformalMesherTest, acceptsMultipleRegionsWithoutPreservingTheirCount)
 {
     Mesh input = buildCubeSurfaceMesh(0.5);

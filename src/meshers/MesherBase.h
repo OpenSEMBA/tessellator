@@ -23,6 +23,7 @@ protected:
     void logNumberOfNodes(std::size_t nNodes) const;
     void logNumberOfHexahedra(std::size_t nHexahedra) const;
     void logGridSize(const Grid& g) const;
+    void logOpenSurfacesInVolumeGroups(const Mesh& openSurfaces) const;
 
     static Grid buildNonSlicingGrid(const Grid& primal, const Grid& enlarged);
     static Grid buildSlicingGrid(const Grid& primal, const Grid& enlarged);
