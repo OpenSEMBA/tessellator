@@ -120,6 +120,14 @@ This contains the information about the mesh file(s). You can specify a single o
   output may therefore contain a different number of closed volume regions,
   together with surface, line, or point remnants.
 
+  A volume supplied as a surface may also contain open faces, such as fins
+  attached to the solid or separate sheets. The closed part is meshed as a
+  volume and the open faces are meshed as surfaces, all in the same output
+  group. The object is rejected if it has no closed part, if closed parts touch
+  along a shared edge or at a single vertex, or if it has internal walls.
+  Surface faces and tetrahedral/hexahedral cells cannot be mixed in the same
+  volume object.
+
 ```json
   "object": {"filename": "thinCylinder.stl", "volume": true}
 ```
