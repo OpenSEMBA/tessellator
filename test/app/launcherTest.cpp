@@ -817,6 +817,38 @@ TEST_F(LauncherTest, launchesConeAsConformalVolume)
         "cone");
 }
 
+TEST_F(LauncherTest, launchesVolumeWithAttachedFin)
+{
+    // Issue #142: a closed body with an open fin sharing one of its edges.
+    const std::string folder = "testData/cases/solidWithFin/";
+    for (const std::string mesher : {"staircase", "conformal"}) {
+        SCOPED_TRACE(mesher);
+        const std::string input =
+            folder + "solid_with_fin." + mesher + ".tessellator.json";
+        const char* arguments[] = {nullptr, "-i", input.c_str()};
+        ASSERT_EQ(launcher(3, arguments), EXIT_SUCCESS);
+
+        const auto mesh = meshlib::vtkIO::readInputMesh(
+            folder + "solid_with_fin." + mesher + ".tessellator.vtk");
+        ASSERT_EQ(1, mesh.groups.size());
+        if (mesher == "staircase") {
+            EXPECT_GT(meshlib::utils::meshTools::countMeshElementsIf(
+                mesh, meshlib::utils::meshTools::isHexahedron), 0);
+        }
+        // The fin is the only part of the object beyond x = 182.
+        bool hasFin = false;
+        for (const auto& element : mesh.groups[0].elements) {
+            if (!element.isTriangle() && !element.isQuad()) {
+                continue;
+            }
+            for (const auto vertex : element.vertices) {
+                hasFin |= mesh.coordinates[vertex][0] > 182.5;
+            }
+        }
+        EXPECT_TRUE(hasFin);
+    }
+}
+
 TEST_F(LauncherTest, readObjectsFromJSON_basic)
 {
     std::string fileName = "testData/cases/multiObject/basic.tessellator.json";

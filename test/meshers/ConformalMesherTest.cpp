@@ -25,6 +25,18 @@ using namespace utils::meshTools;
 
 namespace {
 
+bool groupHasVertexWithX(const Mesh& mesh, double x)
+{
+    for (const Element& element : mesh.groups[0].elements) {
+        for (CoordinateId vertex : element.vertices) {
+            if (std::abs(mesh.coordinates[vertex][X] - x) < 1e-6) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool hasMixedSurfaceAndLowerDimensionalElements(const Mesh& mesh)
 {
     utils::GridTools gridTools(mesh.grid);
@@ -386,6 +398,120 @@ TEST_F(ConformalMesherTest, marksCellsContainingLinesOrNodesAsNonConformal)
         std::set<Cell>({Cell({0, 0, 0})}));
 }
 
+TEST_F(ConformalMesherTest, doesNotMarkCellsWithStructuredWires)
+{
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(1.0);
+    mesh.coordinates = {
+        Relative({0.0, 0.0, 0.0}),
+        Relative({1.0, 0.0, 0.0}),
+        Relative({1.0, 1.0, 0.0}),
+        Relative({0.0, 1.0, 0.0}),
+    };
+    // A staircased wire next to a structured quad.
+    mesh.groups = {Group("wire", {
+        Element({0, 1}, Element::Type::Line),
+        Element({1, 2}, Element::Type::Line),
+        Element({2}, Element::Type::Node),
+        Element({0, 1, 2, 3}),
+    })};
+
+    EXPECT_TRUE(ConformalMesher::cellsContainingNodeOrLineElements(mesh).empty());
+}
+
+TEST_F(ConformalMesherTest, marksCellsWithStructuredWiresNextToConformalSurfaces)
+{
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(1.0);
+    mesh.coordinates = {
+        Relative({0.0, 0.0, 0.0}),
+        Relative({1.0, 0.0, 0.0}),
+        Relative({0.0, 0.0, 0.5}),
+        Relative({1.0, 0.0, 0.5}),
+        Relative({0.0, 1.0, 0.5}),
+    };
+    mesh.groups = {Group("surface", {
+        Element({0, 1}, Element::Type::Line),
+        Element({2, 3, 4}),
+    })};
+
+    EXPECT_EQ(
+        ConformalMesher::cellsContainingNodeOrLineElements(mesh),
+        std::set<Cell>({Cell({0, 0, 0})}));
+}
+
+TEST_F(ConformalMesherTest, consolidateRemovesTrianglesOnFacesWithStructuredQuads)
+{
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(1.0);
+    mesh.coordinates = {
+        Relative({0.0, 0.0, 1.0}),
+        Relative({1.0, 0.0, 1.0}),
+        Relative({1.0, 1.0, 1.0}),
+        Relative({0.0, 1.0, 1.0}),
+    };
+    const Element quad({0, 1, 2, 3});
+    mesh.groups = {Group("surface", {
+        quad,
+        Element({0, 1, 2}),
+        Element({2, 1, 0}),
+    })};
+
+    ConformalMesher::consolidateGridFaceTriangles(mesh);
+
+    EXPECT_EQ(Elements({quad}), mesh.groups[0].elements);
+}
+
+TEST_F(ConformalMesherTest, consolidateReplacesTrianglesCoveringAFaceByAQuad)
+{
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(1.0);
+    mesh.coordinates = {
+        Relative({0.0, 0.0, 1.0}),
+        Relative({1.0, 0.0, 1.0}),
+        Relative({1.0, 1.0, 1.0}),
+        Relative({0.0, 1.0, 1.0}),
+    };
+    // Both diagonals: the face covered twice.
+    mesh.groups = {Group("surface", {
+        Element({0, 1, 2}),
+        Element({0, 2, 3}),
+        Element({0, 1, 3}),
+        Element({1, 2, 3}),
+    })};
+
+    ConformalMesher::consolidateGridFaceTriangles(mesh);
+
+    ASSERT_EQ(1, mesh.groups[0].elements.size());
+    const Element& quad = mesh.groups[0].elements[0];
+    ASSERT_TRUE(quad.isQuad());
+    const Coordinate normal =
+        (mesh.coordinates[quad.vertices[1]] - mesh.coordinates[quad.vertices[0]])
+        ^ (mesh.coordinates[quad.vertices[2]] - mesh.coordinates[quad.vertices[0]]);
+    EXPECT_GT(normal[Z], 0.0);
+}
+
+TEST_F(ConformalMesherTest, consolidateKeepsPartialFacesAndVolumeGroups)
+{
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(1.0);
+    mesh.coordinates = {
+        Relative({0.0, 0.0, 1.0}),
+        Relative({1.0, 0.0, 1.0}),
+        Relative({1.0, 1.0, 1.0}),
+        Relative({0.0, 1.0, 1.0}),
+    };
+    mesh.groups = {
+        Group("half", {Element({0, 1, 2})}),
+        Group("volume", {Element({0, 1, 2}), Element({0, 2, 3})}),
+    };
+    const Mesh original = mesh;
+
+    ConformalMesher::consolidateGridFaceTriangles(mesh, {1});
+
+    EXPECT_EQ(original.groups, mesh.groups);
+}
+
 TEST_F(ConformalMesherTest, marksCellsWithInconsistentlyOrientedSurfaces)
 {
     Mesh mesh;
@@ -399,6 +525,45 @@ TEST_F(ConformalMesherTest, marksCellsWithInconsistentlyOrientedSurfaces)
     mesh.groups = {Group("surface", {
         Element({0, 1, 2}),
         Element({0, 1, 3}),
+    })};
+
+    EXPECT_EQ(
+        ConformalMesher::cellsWithInvalidSurfaceOrientations(mesh),
+        std::set<Cell>({Cell({0, 0, 0})}));
+}
+
+TEST_F(ConformalMesherTest, doesNotMarkCellsWithBackToBackStructuredQuads)
+{
+    // A thin wall staircases into two coincident quads facing opposite ways.
+    // That is valid staircased output and restructuring cannot change it.
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(1.0);
+    mesh.coordinates = {
+        Relative({0.0, 0.0, 1.0}),
+        Relative({1.0, 0.0, 1.0}),
+        Relative({1.0, 1.0, 1.0}),
+        Relative({0.0, 1.0, 1.0}),
+    };
+    mesh.groups = {Group("surface", {
+        Element({0, 1, 2, 3}),
+        Element({0, 3, 2, 1}),
+    })};
+
+    EXPECT_TRUE(ConformalMesher::cellsWithInvalidSurfaceOrientations(mesh).empty());
+}
+
+TEST_F(ConformalMesherTest, marksCellsWithBackToBackTriangles)
+{
+    Mesh mesh;
+    mesh.grid = buildUnitLengthGrid(1.0);
+    mesh.coordinates = {
+        Relative({0.0, 0.0, 0.5}),
+        Relative({1.0, 0.0, 0.5}),
+        Relative({1.0, 1.0, 0.5}),
+    };
+    mesh.groups = {Group("surface", {
+        Element({0, 1, 2}),
+        Element({0, 2, 1}),
     })};
 
     EXPECT_EQ(
@@ -817,6 +982,101 @@ TEST_F(ConformalMesherTest, rejectsOpenMarkedVolume)
         std::runtime_error);
 }
 
+TEST_F(ConformalMesherTest, meshesFinOfMarkedVolumeAsSurfaceOfTheSameGroup)
+{
+    Mesh input = buildCubeSurfaceMeshWithFin(0.5);
+    ConformalMesherOptions options;
+    options.volumeGroups = {0};
+    options.snapperOptions.edgePoints = 4;
+    options.snapperOptions.forbiddenLength = 0.25;
+
+    Mesh result;
+    ASSERT_NO_THROW(result = ConformalMesher(input, options).mesh());
+
+    ASSERT_EQ(1, result.groups.size());
+    bool hasFin = false;
+    for (const Element& element : result.groups[0].elements) {
+        for (CoordinateId vertex : element.vertices) {
+            hasFin |= result.coordinates[vertex][X] > 1.0 + 1e-6;
+        }
+    }
+    EXPECT_TRUE(hasFin);
+}
+
+TEST_F(ConformalMesherTest, meshesQuadFinOfMarkedVolumeAsSurfaceOfTheSameGroup)
+{
+    Mesh input = buildCubeSurfaceMeshWithQuadFin(0.5);
+    ConformalMesherOptions options;
+    options.volumeGroups = {0};
+    options.snapperOptions.edgePoints = 4;
+    options.snapperOptions.forbiddenLength = 0.25;
+
+    Mesh result;
+    ASSERT_NO_THROW(result = ConformalMesher(input, options).mesh());
+
+    ASSERT_EQ(1, result.groups.size());
+    bool hasFin = false;
+    for (const Element& element : result.groups[0].elements) {
+        if (!element.isTriangle() && !element.isQuad()) {
+            continue;
+        }
+        for (CoordinateId vertex : element.vertices) {
+            hasFin |= result.coordinates[vertex][X] > 1.0 + 1e-6;
+        }
+    }
+    EXPECT_TRUE(hasFin);
+}
+
+TEST_F(ConformalMesherTest, meshWithFinIsTheSameForAnyNumberOfThreads)
+{
+    const Mesh input = buildCubeSurfaceMeshWithFin(0.5);
+    ConformalMesherOptions options;
+    options.volumeGroups = {0};
+    options.snapperOptions.edgePoints = 4;
+    options.snapperOptions.forbiddenLength = 0.25;
+
+    const Mesh reference = withNumberOfThreads(1, [&] {
+        return ConformalMesher(input, options).mesh();
+    });
+    for (const int threads : {2, 7}) {
+        SCOPED_TRACE("threads = " + std::to_string(threads));
+        EXPECT_EQ(reference, withNumberOfThreads(threads, [&] {
+            return ConformalMesher(input, options).mesh();
+        }));
+    }
+}
+
+TEST_F(ConformalMesherTest, meshesDetachedOpenSurfaceOfMarkedVolume)
+{
+    Mesh input = buildCubeSurfaceMesh(0.5);
+    const CoordinateId first = input.coordinates.size();
+    input.coordinates.insert(input.coordinates.end(), {
+        Coordinate({-0.75, -0.75, 1.75}),
+        Coordinate({ 1.75, -0.75, 1.75}),
+        Coordinate({ 1.75,  1.75, 1.75}),
+        Coordinate({-0.75,  1.75, 1.75})});
+    input.groups[0].elements.push_back(Element({first, first + 1, first + 2}));
+    input.groups[0].elements.push_back(Element({first, first + 2, first + 3}));
+    ConformalMesherOptions options;
+    options.volumeGroups = {0};
+    options.snapperOptions.edgePoints = 4;
+    options.snapperOptions.forbiddenLength = 0.25;
+
+    Mesh result;
+    ASSERT_NO_THROW(result = ConformalMesher(input, options).mesh());
+
+    ASSERT_EQ(1, result.groups.size());
+    bool hasSheet = false;
+    for (const Element& element : result.groups[0].elements) {
+        bool onSheet = true;
+        for (CoordinateId vertex : element.vertices) {
+            onSheet &= result.coordinates[vertex][Z] > 1.5;
+        }
+        hasSheet |= onSheet;
+    }
+    EXPECT_TRUE(hasSheet);
+}
+
 TEST_F(ConformalMesherTest, acceptsMultipleRegionsWithoutPreservingTheirCount)
 {
     Mesh input = buildCubeSurfaceMesh(0.5);
@@ -859,6 +1119,72 @@ TEST_F(ConformalMesherTest, staircasesPlanarVolumeDegeneration)
 
     EXPECT_GT(countMeshElementsIf(result, isQuad), 0);
     EXPECT_NO_THROW(checkNoCellsAreCrossed(result));
+}
+
+TEST_F(ConformalMesherTest, volumeKeepsEndSegmentsNotCoveredByTheVolume)
+{
+    // Unit cube whose x = 1 face is moved to x = 0.87. With
+    // forbiddenLength = 0.25 and edgePoints = 4, the volume lies on the
+    // x < 0.87 side, so the end segment next to the corner at x = 1 is
+    // PEC-free: snapping that face to 0.85 or 0.95 would leave a PEC-free
+    // segment shorter than forbiddenLength. Both surface and volume snap it
+    // to x = 0.75.
+    Mesh input = buildCubeSurfaceMesh(1.0);
+    for (Coordinate& coordinate : input.coordinates) {
+        if (coordinate[X] == 1.0) {
+            coordinate[X] = 0.87;
+        }
+    }
+
+    ConformalMesherOptions surfaceOptions;
+    surfaceOptions.snapperOptions.edgePoints = 4;
+    surfaceOptions.snapperOptions.forbiddenLength = 0.25;
+    const Mesh surface = ConformalMesher(input, surfaceOptions).mesh();
+    EXPECT_TRUE(groupHasVertexWithX(surface, 0.75));
+    EXPECT_FALSE(groupHasVertexWithX(surface, 0.85));
+    EXPECT_NO_THROW(checkNoCellsAreCrossed(surface));
+
+    ConformalMesherOptions volumeOptions = surfaceOptions;
+    volumeOptions.volumeGroups = {0};
+    const Mesh volume = ConformalMesher(input, volumeOptions).mesh();
+    ASSERT_FALSE(volume.groups[0].elements.empty());
+    EXPECT_TRUE(isAClosedTopology(volume.groups[0].elements));
+    EXPECT_TRUE(groupHasVertexWithX(volume, 0.75));
+    EXPECT_FALSE(groupHasVertexWithX(volume, 0.85));
+    EXPECT_NO_THROW(checkNoCellsAreCrossed(volume));
+    EXPECT_NO_THROW(checkNoNullAreasExist(volume));
+}
+
+TEST_F(ConformalMesherTest, volumeSnapsInsideEndSegmentsCoveredByTheVolume)
+{
+    // Same cube with the x = 0 face moved to x = 0.87, so the volume lies on
+    // the x > 0.87 side. The end segment next to the corner at x = 1 is now
+    // covered by the volume and the volume may snap the x = 0.87 face to
+    // x = 0.85, while a surface snaps it to x = 0.75.
+    Mesh input = buildCubeSurfaceMesh(1.0);
+    for (Coordinate& coordinate : input.coordinates) {
+        if (coordinate[X] == 0.0) {
+            coordinate[X] = 0.87;
+        }
+    }
+
+    ConformalMesherOptions surfaceOptions;
+    surfaceOptions.snapperOptions.edgePoints = 4;
+    surfaceOptions.snapperOptions.forbiddenLength = 0.25;
+    const Mesh surface = ConformalMesher(input, surfaceOptions).mesh();
+    EXPECT_TRUE(groupHasVertexWithX(surface, 0.75));
+    EXPECT_FALSE(groupHasVertexWithX(surface, 0.85));
+    EXPECT_NO_THROW(checkNoCellsAreCrossed(surface));
+
+    ConformalMesherOptions volumeOptions = surfaceOptions;
+    volumeOptions.volumeGroups = {0};
+    const Mesh volume = ConformalMesher(input, volumeOptions).mesh();
+    ASSERT_FALSE(volume.groups[0].elements.empty());
+    EXPECT_TRUE(isAClosedTopology(volume.groups[0].elements));
+    EXPECT_TRUE(groupHasVertexWithX(volume, 0.85));
+    EXPECT_FALSE(groupHasVertexWithX(volume, 0.75));
+    EXPECT_NO_THROW(checkNoCellsAreCrossed(volume));
+    EXPECT_NO_THROW(checkNoNullAreasExist(volume));
 }
 
 TEST_F(ConformalMesherTest, staircasesLinearVolumeDegeneration)
@@ -1044,6 +1370,35 @@ TEST_F(ConformalMesherTest, plateWithHole)
     }
 }
 
+TEST_F(ConformalMesherTest, alhambraWithEdgePointsHasNoNonConformalCells)
+{
+    // Regression test for issue #94: cells breaking the conformal rules were
+    // left in the output after selective structuring.
+    // The issue's grid and one with twice its resolution.
+    for (const std::size_t refinement : {1, 2}) {
+        SCOPED_TRACE("refinement " + std::to_string(refinement));
+        const std::string inputFilename = "testData/cases/alhambra/alhambra.stl";
+        Mesh inputMesh = vtkIO::readInputMesh(inputFilename);
+        inputMesh.grid[X] = utils::GridTools::linspace(-60.0, 60.0, 60 * refinement + 1);
+        inputMesh.grid[Y] = utils::GridTools::linspace(-60.0, 60.0, 60 * refinement + 1);
+        inputMesh.grid[Z] = utils::GridTools::linspace(-9.36367, 18.72734, 15 * refinement + 1);
+
+        ConformalMesherOptions options;
+        options.snapperOptions.edgePoints = 10;
+        options.snapperOptions.forbiddenLength = 0.05;
+        options.compress = false;
+
+        Mesh mesh = ConformalMesher(inputMesh, options).mesh();
+        ASSERT_NE(0, mesh.countElems());
+
+        mesh.coordinates = utils::GridTools{mesh.grid}.absoluteToRelative(mesh.coordinates);
+        EXPECT_EQ(0, ConformalMesher::cellsWithMoreThanAVertexInsideEdge(mesh).size());
+        EXPECT_EQ(0, ConformalMesher::cellsWithMoreThanAPathPerFace(mesh).size());
+        EXPECT_EQ(0, ConformalMesher::cellsContainingNodeOrLineElements(mesh).size());
+        EXPECT_EQ(0, ConformalMesher::cellsWithInvalidSurfaceOrientations(mesh).size());
+    }
+}
+
 TEST_F(ConformalMesherTest, plateWithCircularHoleIsNotStaircased)
 {
     // Regression test for issue #128: a 100 mm plate with a centred circular
@@ -1152,7 +1507,5 @@ TEST_F(ConformalMesherTest, plateWithCircularHoleIsNotStaircased)
     
 //     EXPECT_EQ(4, countMeshElementsIf(p, isTriangle));
 // }
-
-
 
 }

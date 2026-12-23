@@ -29,6 +29,12 @@ public:
         const Mesh& mesh, const std::set<GroupId>& ignoredGroups = {});
     static std::set<Cell> cellsWithInteriorDisconnectedPatches(const Mesh& mesh);
     static std::set<Cell> cellsWithAVertexInAnEdgeForbiddenRegion(const Mesh& mesh);
+    // Removes triangles between grid vertices that cover a grid face already
+    // covered by a structured quad and, if mergeIntoQuads, replaces triangles
+    // covering a whole grid face by a quad. Volume groups are left untouched.
+    static void consolidateGridFaceTriangles(
+        Mesh& mesh, const std::set<GroupId>& volumeGroups = {},
+        bool mergeIntoQuads = true);
 private:
     Mesh inputMesh_;
     ConformalMesherOptions opts_;
